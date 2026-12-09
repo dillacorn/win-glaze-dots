@@ -185,6 +185,8 @@ window_rules:
       - window_process: { regex: "^WindowsTerminal(\\.exe)?$" }
         window_title: { equals: "Qalc" }
       - window_process: { regex: "^WindowsTerminal(\\.exe)?$" }
+        window_title: { equals: "WGDot OpenCode" }
+      - window_process: { regex: "^WindowsTerminal(\\.exe)?$" }
         window_title: { equals: "btop" }
 
 binding_modes:
@@ -226,6 +228,8 @@ binding_modes:
 
       - commands: ['shell-exec %LOCALAPPDATA%\wgdot\bin\wgdotw.exe theme-window-toggle']
         bindings: ["lwin+alt+t", "rwin+alt+t"]
+      - commands: ['shell-exec %LOCALAPPDATA%\wgdot\bin\wgdotw.exe ai-window-toggle']
+        bindings: ["lwin+o", "rwin+o"]
       - commands: ["toggle-tiling"]
         bindings: ["lwin+t", "rwin+t"]
       - commands: ["toggle-tiling-direction"]
@@ -431,6 +435,9 @@ keybindings:
 
   - commands: ['shell-exec %LOCALAPPDATA%\wgdot\bin\wgdotw.exe theme-window-toggle']
     bindings: ["lwin+alt+t", "rwin+alt+t"]
+
+  - commands: ['shell-exec %LOCALAPPDATA%\wgdot\bin\wgdotw.exe ai-window-toggle']
+    bindings: ["lwin+o", "rwin+o"]
 
   - commands: ['shell-exec %LOCALAPPDATA%\wgdot\bin\wgdotw.exe power-menu super-p']
     bindings: ["lwin+p", "rwin+p"]

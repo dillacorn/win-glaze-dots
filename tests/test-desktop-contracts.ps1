@@ -70,7 +70,8 @@ try {
             'BarAutoHideToggle',
             'GlazeWmBindingModeToggleFromArgs',
             'GlazeWmWindowBehaviorToggle',
-            'RawAccelToggle'
+            'RawAccelToggle',
+            'AiWindowToggle'
         )) {
             Require ($null -ne (Get-NativeMethod $name)) ('Approved scoped native desktop helper is missing: ' + $name)
         }
@@ -131,11 +132,32 @@ try {
             Remove-Item -LiteralPath $manifest -Force -ErrorAction SilentlyContinue
         }
 
-        $outsideManifest = Join-Path $repo 'wgdot-yazi-drag-invalid.txt'
-        $rejected = $false
-        try { Invoke-Native 'NormalizeYaziDragListPath' @($outsideManifest) | Out-Null }
-        catch { $rejected = $true }
-        Require $rejected 'Yazi drag accepted a manifest outside the temporary directory'
+        # The private CI checkout may itself be under TEMP. Construct a sibling
+        # of the actual temporary directory instead of assuming $repo is outside it.
+        $tempRoot = [IO.Path]::GetFullPath([IO.Path]::GetTempPath())
+        $tempRoot = $tempRoot.TrimEnd([char[]]@('\', '/'))
+        $parent = [IO.Directory]::GetParent($tempRoot)
+        Require ($null -ne $parent) 'Cannot construct an outside-TEMP test fixture'
+        $outsideDir = Join-Path $parent.FullName (([IO.Path]::GetFileName($tempRoot)) + '-wgdot-boundary')
+        $outsideManifest = Join-Path $outsideDir 'wgdot-yazi-drag-invalid.txt'
+        $tempPrefix = $tempRoot + [IO.Path]::DirectorySeparatorChar
+        Require (-not ([IO.Path]::GetFullPath($outsideManifest)).StartsWith($tempPrefix, [StringComparison]::OrdinalIgnoreCase)) 'Outside-TEMP fixture is inside TEMP'
+        foreach ($invalid in @(
+            $outsideManifest,
+            (Join-Path $tempRoot 'not-a-wgdot-yazi-drag.txt'),
+            (Join-Path $tempRoot 'wgdot-yazi-drag-invalid.json')
+        )) {
+            $rejected = $false
+            try { Invoke-Native 'NormalizeYaziDragListPath' @($invalid) | Out-Null }
+            catch {
+                # Windows PowerShell can wrap reflection failures in MethodInvocationException.
+                # Check the underlying native rejection, not the PowerShell wrapper message.
+                $cause = $_.Exception.GetBaseException()
+                if ($cause.GetType() -ne [System.Exception] -or $cause.Message -cne 'Yazi drag manifest must be a WGDot Yazi temp file.') { throw }
+                $rejected = $true
+            }
+            Require $rejected ('Yazi drag accepted an invalid manifest: ' + $invalid)
+        }
     }
 
     Check 'windowless WGDot frontend preserves exact argument boundaries' {

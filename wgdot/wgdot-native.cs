@@ -1429,6 +1429,12 @@ internal static class WgdotNative
             if (command == "git-reset") return GitManagedFromArgs("reset", args.Skip(1).ToArray());
             if (command == "apply-tweak") return ApplyTweakFromArgs(args.Skip(1).ToArray());
             if (command == "mic-suppression") return MicSuppressionFromArgs(args.Skip(1).ToArray());
+            if (command == "source") return SourceFromArgs(args.Skip(1).ToArray());
+            if (command == "private-source-self-test") return PrivateSourceSelfTest(args.Skip(1).ToArray());
+            if (command == "ai") return AiFromArgs(args.Skip(1).ToArray());
+            if (command == "ai-window-toggle") return AiWindowToggle(true);
+            if (command == "ai-window-open") return AiWindowToggle(false);
+            if (command == "ai-session") { AiRequireUser(); return AiLaunch(new[]{"--return-menu", "--continue"}); }
             if (command == "restore-clipboard-history") return RestorePrivacySexyClipboardHistory();
             if (command == "restore-screenshot-border-control") return RestorePrivacySexyScreenshotBorderControl();
             if (command == "restore-screenshot-border-control-elevated") return RestorePrivacySexyScreenshotBorderControl();
@@ -1511,6 +1517,7 @@ internal static class WgdotNative
             String.Equals(command, "dots-only", StringComparison.OrdinalIgnoreCase) ||
             String.Equals(command, "apply-tweak", StringComparison.OrdinalIgnoreCase) ||
             String.Equals(command, "mic-suppression", StringComparison.OrdinalIgnoreCase) ||
+            String.Equals(command, "ai", StringComparison.OrdinalIgnoreCase) ||
             String.Equals(command, "restore-screenshot-border-control", StringComparison.OrdinalIgnoreCase) ||
             String.Equals(command, "window-audit", StringComparison.OrdinalIgnoreCase) ||
             String.Equals(command, "software", StringComparison.OrdinalIgnoreCase) ||
@@ -1628,6 +1635,19 @@ internal static class WgdotNative
             "1",
             StringComparison.Ordinal);
 
+        bool localCheckout=String.Equals(Environment.GetEnvironmentVariable("WGDOT_LOCAL_CHECKOUT_ONLY"),"1",StringComparison.Ordinal);
+        if(localCheckout)
+        {
+            if(!sourceExplicit||String.IsNullOrEmpty(sourceRoot)||!Regex.IsMatch(sourceRevision,"^[0-9a-fA-F]{40}$"))
+                throw new InvalidOperationException("Private checkout requires an explicit branch and immutable revision.");
+            ValidateBranchName(sourceRef);
+            var head=RunWithTimeout("git.exe",BuildCommandLine(new[]{"-C",sourceRoot,"rev-parse","HEAD"}),null,15000);
+            var currentBranch=RunWithTimeout("git.exe",BuildCommandLine(new[]{"-C",sourceRoot,"branch","--show-current"}),null,15000);
+            var changes=RunWithTimeout("git.exe",BuildCommandLine(new[]{"-C",sourceRoot,"status","--porcelain","--untracked-files=no"}),null,15000);
+            if(head.ExitCode!=0||currentBranch.ExitCode!=0||changes.ExitCode!=0||!String.Equals(head.StdOut.Trim(),sourceRevision,StringComparison.OrdinalIgnoreCase)||currentBranch.StdOut.Trim()!=sourceRef||!String.IsNullOrWhiteSpace(changes.StdOut))
+                throw new InvalidOperationException("Local checkout branch, revision or cleanliness verification failed.");
+        }
+
         bool replacingInstalledRuntime =
             !String.Equals(
                 Path.GetFullPath(currentExe),
@@ -1686,6 +1706,8 @@ internal static class WgdotNative
         state["sourceRef"] = sourceRef;
         state["sourceRevision"] = sourceRevision;
         state["sourceExplicit"] = sourceExplicit;
+        state["sourceProvider"] = ProviderKey();
+        state["localCheckoutOnly"] = localCheckout;
         state["executionPolicyIndependent"] = true;
         WriteJson(BootstrapStatePath, state);
 
@@ -1704,6 +1726,7 @@ internal static class WgdotNative
         Console.WriteLine("Install root: " + InstallRoot);
         Console.WriteLine("Executable: " + Process.GetCurrentProcess().MainModule.FileName);
         Console.WriteLine("PowerShell execution policy required: no");
+        Console.WriteLine("Update source: " + SourceLabel());
 
         var state = ReadJson(BootstrapStatePath);
         if (state != null)
@@ -1715,6 +1738,7 @@ internal static class WgdotNative
             if (!String.IsNullOrWhiteSpace(sourceRef)) Console.WriteLine("Runtime source ref: " + sourceRef);
             if (!String.IsNullOrWhiteSpace(sourceRevision)) Console.WriteLine("Runtime source revision: " + sourceRevision);
             if (GetBool(state, "sourceExplicit")) Console.WriteLine("Runtime config source: explicit ref testing");
+            if (GetBool(state,"localCheckoutOnly")) Console.WriteLine("Runtime refresh: pinned local checkout (explicit private testing)");
             Console.WriteLine("Installed: " + GetString(state, "installedAt"));
         }
 
@@ -1742,75 +1766,1894 @@ internal static class WgdotNative
     {
         if (IsSafeMode() && HasPendingGpuSafeModeCleanup())
             return GpuSafeResume(ReadPendingGpuStateSha256());
+        if (ShowGpuPendingNotice()) Pause();
 
-        if (ShowGpuPendingNotice())
-            Pause();
-
-        var items = new List<string>
-        {
-            "Update managed dots",
-            "Software / startup manager",
-            "GPU driver maintenance",
-            "Cursor theme switcher",
-            "Windows tweaks / integrations",
-            "Reset / reconfigure managed dots",
-            "Review changes without applying",
-            "Backup manager",
-            "Manual PowerShell fallback",
-            "Version / status",
-            "Development / testing",
-            "Exit"
+        var items = new List<string> {
+            "Update managed dots", "Review changes without applying", "Reset / reconfigure managed dots",
+            "Backup manager", "Software / startup manager", "GPU driver maintenance",
+            "Cursor theme switcher", "Windows tweaks / integrations", "AI Management",
+            "Version / status", "Manual PowerShell fallback", "Development / testing", "Update source (GitHub/Forgejo)", "Exit"
         };
-
+        var groups = new Dictionary<int,string> {{0,"Managed configuration"},{4,"System maintenance"},{9,"Support & development"}};
         while (true)
         {
-            int choice = ReadSingleChoice("Maintenance", items, 0);
-            if (choice < 0 || choice == 11) return 0;
-
+            int choice = ReadGroupedChoice("maintenance", "Maintenance", items, 0, groups);
+            if (choice < 0 || choice == 13) return 0;
             try
             {
-                if (choice == 0)
+                switch (choice)
                 {
-                    ManagedOperation("update", ResolveStableSource());
-                    Pause();
+                    case 0: ManagedOperation("update", ResolveStableSource()); Pause(); break;
+                    case 1: ManagedOperation("review", ResolveStableSource()); Pause(); break;
+                    case 2: ManagedOperation("reset", ResolveStableSource()); Pause(); break;
+                    case 3: BackupManager(); break;
+                    case 4: SoftwareManager(); break;
+                    case 5: GpuDriverMaintenance(); break;
+                    case 6: CursorManager(); break;
+                    case 7: TweakManager(); break;
+                    case 8: AiMenu(); break;
+                    case 9: WriteTitle("Version / status"); Status(); Pause(); break;
+                    case 10: ShowManualFallback(); Pause(); break;
+                    case 11: ShowDevelopmentMenu(); break;
+                    case 12: SourceMenu(); break;
                 }
-                else if (choice == 1) SoftwareManager();
-                else if (choice == 2) GpuDriverMaintenance();
-                else if (choice == 3) CursorManager();
-                else if (choice == 4) TweakManager();
-                else if (choice == 5)
-                {
-                    ManagedOperation("reset", ResolveStableSource());
-                    Pause();
-                }
-                else if (choice == 6)
-                {
-                    ManagedOperation("review", ResolveStableSource());
-                    Pause();
-                }
-                else if (choice == 7) BackupManager();
-                else if (choice == 8)
-                {
-                    ShowManualFallback();
-                    Pause();
-                }
-                else if (choice == 9)
-                {
-                    WriteTitle("Version / status");
-                    Status();
-                    Pause();
-                }
-                else if (choice == 10) ShowDevelopmentMenu();
             }
             catch (Exception ex)
             {
-                Console.WriteLine();
                 Console.ForegroundColor = ConsoleColor.Red;
                 Console.WriteLine("ERROR: " + ex.Message);
                 Console.ResetColor();
                 Pause();
             }
         }
+    }
+
+    // Optional AI maintenance; no entry in the ordinary software reconcile plan.
+    static readonly string AiRoot = Path.Combine(InstallRoot, "ai");
+    const string AiOpenCodeId = "Anomaly.OpenCode";
+    const string AiLocalEndpoint = "http://127.0.0.1:11434";
+
+    static void AiRequireUser()
+    {
+        if (IsAdministrator()) throw new InvalidOperationException("Run AI Management in a normal, non-elevated terminal.");
+    }
+
+    static bool AiConfirm(string message)
+    {
+        if (Console.IsInputRedirected) throw new InvalidOperationException("An interactive confirmation is required.");
+        Console.Write(message + " [y/N]: ");
+        return String.Equals((Console.ReadLine() ?? "").Trim(), "y", StringComparison.OrdinalIgnoreCase);
+    }
+
+    static string AiInput(string message)
+    {
+        if (Console.IsInputRedirected) throw new InvalidOperationException("An interactive terminal is required.");
+        Console.Write(message + ": ");
+        return (Console.ReadLine() ?? "").Trim();
+    }
+
+    static string AiQuote(string value)
+    {
+        var result = new StringBuilder();
+        result.Append('"');
+        int slashes = 0;
+        foreach (char c in value ?? "")
+        {
+            if (c == '\\') { slashes++; continue; }
+            if (c == '"') result.Append('\\', slashes * 2 + 1);
+            else result.Append('\\', slashes);
+            slashes = 0;
+            result.Append(c);
+        }
+        result.Append('\\', slashes * 2);
+        result.Append('"');
+        return result.ToString();
+    }
+
+    static string AiArguments(IEnumerable<string> args)
+    {
+        return String.Join(" ", args.Select(AiQuote).ToArray());
+    }
+
+    static int AiRun(string exe, params string[] args)
+    {
+        if (String.IsNullOrEmpty(exe)) throw new InvalidOperationException("Required executable is not installed.");
+        using (Process process = Process.Start(new ProcessStartInfo(exe, AiArguments(args)) {
+            UseShellExecute = false, CreateNoWindow = false }))
+        {
+            if (process == null) throw new InvalidOperationException("Could not start application.");
+            process.WaitForExit();
+            return process.ExitCode;
+        }
+    }
+
+    static void AiRequireSuccess(int code)
+    {
+        if (code != 0) throw new InvalidOperationException("Native command failed (exit " + code + ").");
+    }
+
+    static void AiNoReparse(string path)
+    {
+        for (string current = Path.GetFullPath(path); !String.IsNullOrEmpty(current); current = Path.GetDirectoryName(current))
+        {
+            if ((File.Exists(current) || Directory.Exists(current)) &&
+                (File.GetAttributes(current) & FileAttributes.ReparsePoint) != 0)
+                throw new InvalidOperationException("Reparse point refused: " + current);
+        }
+    }
+
+    static string AiPackageRoot(string id)
+    {
+        if (id != "opencode" && id != "ollama") throw new ArgumentException("Choose opencode or ollama.");
+        return Path.Combine(AiRoot, id);
+    }
+
+    static string AiReceipt(string id) { return Path.Combine(AiPackageRoot(id), ".wgdot-package.json"); }
+
+    static string AiContained(string root, string relative)
+    {
+        if (String.IsNullOrWhiteSpace(relative) || Path.IsPathRooted(relative) || relative.IndexOf(':') >= 0)
+            throw new InvalidOperationException("Unsafe relative path.");
+        string full = Path.GetFullPath(Path.Combine(root, relative));
+        if (!full.StartsWith(Path.GetFullPath(root).TrimEnd('\\') + "\\", StringComparison.OrdinalIgnoreCase))
+            throw new InvalidOperationException("Path escapes package root.");
+        return full;
+    }
+
+    static Dictionary<string, object> AiReadReceipt(string id)
+    {
+        string root = AiPackageRoot(id);
+        if (!Directory.Exists(root)) return null;
+        AiNoReparse(root);
+        AiNoReparse(AiReceipt(id));
+        var receipt = ReadJson(AiReceipt(id));
+        if (receipt == null || GetString(receipt, "package") != id)
+            throw new InvalidOperationException("Unrecognized package directory; no changes made: " + root);
+        return receipt;
+    }
+
+    static void AiTree(string root, string directory, Dictionary<string, object> files, bool skipReceipt)
+    {
+        AiNoReparse(directory);
+        foreach (string file in Directory.GetFiles(directory))
+        {
+            AiNoReparse(file);
+            string relative = file.Substring(root.Length + 1);
+            if (skipReceipt && relative == ".wgdot-package.json") continue;
+            files.Add(relative, Sha256OrNull(file));
+        }
+        foreach (string child in Directory.GetDirectories(directory))
+            AiTree(root, child, files, false);
+    }
+
+    static Dictionary<string, object> AiOwned(string id)
+    {
+        var receipt = AiReadReceipt(id);
+        if (receipt == null) return null;
+        var expected = GetDictionary(receipt, "files");
+        var actual = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
+        string root = AiPackageRoot(id);
+        AiTree(root, root, actual, true);
+        if (actual.Count != expected.Count || actual.Any(x => !expected.ContainsKey(x.Key) ||
+            !String.Equals(Convert.ToString(x.Value), Convert.ToString(expected[x.Key]), StringComparison.OrdinalIgnoreCase)))
+            throw new InvalidOperationException("Managed files changed; update/removal refused. Preserve or inspect them manually.");
+        string exe = AiContained(root, GetString(receipt, "exe"));
+        if (!File.Exists(exe) || !String.Equals(Path.GetFileName(exe), id + ".exe", StringComparison.OrdinalIgnoreCase))
+            throw new InvalidOperationException("Managed executable receipt is invalid.");
+        return receipt;
+    }
+
+    static string AiIndependent(string id)
+    {
+        string home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        string local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        string programFiles = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
+        string[] known = {
+            Path.Combine(home, "." + id, "bin", id + ".exe"),
+            Path.Combine(local, "Microsoft", "WinGet", "Links", id + ".exe"),
+            Path.Combine(local, "Programs", id, id + ".exe"),
+            Path.Combine(programFiles, id, id + ".exe")
+        };
+        string found = FindRegisteredAppPath(id + ".exe");
+        var paths = new List<string>(known);
+        if (!String.IsNullOrWhiteSpace(found)) paths.Insert(0, found);
+        foreach (string path in (Environment.GetEnvironmentVariable("PATH") ?? "").Split(';'))
+        {
+            if (String.IsNullOrWhiteSpace(path)) continue;
+            try {
+                string expanded = Environment.ExpandEnvironmentVariables(path.Trim().Trim('"'));
+                if (Path.IsPathRooted(expanded)) paths.Add(Path.Combine(expanded, id + ".exe"));
+            } catch (ArgumentException) { }
+        }
+        string own = AiPackageRoot(id).TrimEnd('\\') + "\\";
+        return paths.FirstOrDefault(x => File.Exists(x) &&
+            !Path.GetFullPath(x).StartsWith(own, StringComparison.OrdinalIgnoreCase));
+    }
+
+    static string AiExecutable(string id)
+    {
+        var receipt = AiReadReceipt(id);
+        if (receipt != null)
+        {
+            string exe = AiContained(AiPackageRoot(id), GetString(receipt, "exe"));
+            if (!File.Exists(exe)) throw new InvalidOperationException("Managed executable is missing.");
+            return exe;
+        }
+        return AiIndependent(id);
+    }
+
+    static string AiVersion(string exe)
+    {
+        if (String.IsNullOrEmpty(exe)) return "";
+        var result = RunWithTimeout(exe, "--version", null, 15000);
+        if (result.ExitCode != 0 || result.TimedOut) return "";
+        Match m = Regex.Match(result.StdOut ?? "", @"(?<![0-9])([0-9]+\.[0-9]+\.[0-9]+)(?![0-9])");
+        return m.Success ? m.Groups[1].Value : "";
+    }
+
+    static string AiOpenCode()
+    {
+        string exe = AiExecutable("opencode");
+        if (!AiVersion(exe).StartsWith("2.", StringComparison.Ordinal))
+            throw new InvalidOperationException("A verified OpenCode v2 executable is required. Existing v1 installations are not migrated by WGDot.");
+        return exe;
+    }
+
+    static string AiPathReceipt(string id) { return Path.Combine(AiRoot,id+"-path.json"); }
+
+    static void AiRemoveNativePath(string id)
+    {
+        if(!String.IsNullOrEmpty(TestRootOverride))return;
+        string receipt=AiPathReceipt(id);AiNoReparse(receipt);
+        var saved=ReadJson(receipt);
+        if(saved==null)return;
+        string entry=GetString(saved,"entry");
+        if(String.IsNullOrEmpty(entry) || !Path.IsPathRooted(entry) ||
+            !Path.GetFullPath(entry).StartsWith(AiPackageRoot(id).TrimEnd('\\')+"\\",StringComparison.OrdinalIgnoreCase) &&
+            !String.Equals(Path.GetFullPath(entry),AiPackageRoot(id),StringComparison.OrdinalIgnoreCase))
+            throw new InvalidOperationException("Unrecognized AI PATH receipt.");
+        using(var key=Registry.CurrentUser.OpenSubKey("Environment",true))
+        {
+            if(key!=null)
+            {
+                string current=Convert.ToString(key.GetValue("Path","",RegistryValueOptions.DoNotExpandEnvironmentNames));
+                var parts=current.Split(';').ToList();
+                int exact=parts.Count(x=>String.Equals(x,entry,StringComparison.Ordinal));
+                if(exact>1)throw new InvalidOperationException("Duplicate managed PATH entries; leave them for manual review.");
+                if(exact==1)
+                {
+                    parts.Remove(entry);
+                    key.SetValue("Path",String.Join(";",parts.ToArray()),key.GetValueKind("Path"));
+                    BroadcastEnvironmentChange();
+                }
+            }
+        }
+        File.Delete(receipt);
+    }
+
+    static void AiRegisterNativePath(string id)
+    {
+        if(!String.IsNullOrEmpty(TestRootOverride))return;
+        if(AiReadReceipt(id)==null)return;
+        string entry=Path.GetDirectoryName(AiExecutable(id)), receipt=AiPathReceipt(id);
+        AiNoReparse(receipt);
+        var prior=ReadJson(receipt);
+        if(prior!=null && GetString(prior,"entry")!=entry)AiRemoveNativePath(id);
+        using(var key=Registry.CurrentUser.CreateSubKey("Environment"))
+        {
+            string current=Convert.ToString(key.GetValue("Path","",RegistryValueOptions.DoNotExpandEnvironmentNames));
+            if(current.Split(';').Any(x=>String.Equals(Environment.ExpandEnvironmentVariables(x.Trim().Trim('"')).TrimEnd('\\'),entry.TrimEnd('\\'),StringComparison.OrdinalIgnoreCase)))return;
+            if(!AiConfirm("Add the managed "+id+" directory to your user PATH for future terminals"))return;
+            // Re-read after confirmation; never replace an unrelated entry.
+            current=Convert.ToString(key.GetValue("Path","",RegistryValueOptions.DoNotExpandEnvironmentNames));
+            if(current.Split(';').Any(x=>String.Equals(Environment.ExpandEnvironmentVariables(x.Trim().Trim('"')).TrimEnd('\\'),entry.TrimEnd('\\'),StringComparison.OrdinalIgnoreCase)))return;
+            RegistryValueKind kind=key.GetValue("Path",null)!=null?key.GetValueKind("Path"):RegistryValueKind.ExpandString;
+            key.SetValue("Path",String.IsNullOrEmpty(current)?entry:current.TrimEnd(';')+";"+entry,kind);
+            WriteTextAtomic(receipt,Json.Serialize(new Dictionary<string,object>{{"entry",entry}}));
+        }
+        BroadcastEnvironmentChange();
+        Console.WriteLine("Native "+id+" command available in future terminals.");
+    }
+
+    static bool AiIndependentShim(string id)
+    {
+        string own=AiPackageRoot(id).TrimEnd('\\')+"\\";
+        var paths=new List<string>((Environment.GetEnvironmentVariable("PATH")??"").Split(';'));
+        paths.Add(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),"npm"));
+        foreach(string path in paths)
+        {
+            try
+            {
+                string expanded=Environment.ExpandEnvironmentVariables(path.Trim().Trim('"'));
+                if(!Path.IsPathRooted(expanded))continue;
+                foreach(string ext in new[]{".cmd",".bat"})
+                {
+                    string candidate=Path.GetFullPath(Path.Combine(expanded,id+ext));
+                    if(!candidate.StartsWith(own,StringComparison.OrdinalIgnoreCase)&&File.Exists(candidate))return true;
+                }
+            }
+            catch(ArgumentException){}
+        }
+        return false;
+    }
+
+    static string AiPackageStatus(string id)
+    {
+        try
+        {
+            var receipt = AiReadReceipt(id);
+            if (receipt != null)
+                return File.Exists(AiContained(AiPackageRoot(id), GetString(receipt, "exe"))) ?
+                    "managed " + GetString(receipt, "version") : "managed executable missing";
+            return !String.IsNullOrEmpty(AiIndependent(id)) ? "independent installation" : AiIndependentShim(id) ? "independent command wrapper (native maintenance)" : "not detected";
+        }
+        catch (Exception) { return "unrecognized / damaged installation"; }
+    }
+
+    static Dictionary<string, object> AiJsonRequest(string address, string method, object body, int timeout)
+    {
+        var request = (HttpWebRequest)WebRequest.Create(address);
+        request.Method = method;
+        request.Timeout = timeout;
+        request.ReadWriteTimeout = timeout;
+        request.AllowAutoRedirect = false;
+        request.UserAgent = "WGDot-AI";
+        request.Accept = "application/json";
+        if (new Uri(address).IsLoopback) request.Proxy = null;
+        if (body != null)
+        {
+            byte[] bytes = Encoding.UTF8.GetBytes(Json.Serialize(body));
+            request.ContentType = "application/json";
+            request.ContentLength = bytes.Length;
+            using (var stream = request.GetRequestStream()) stream.Write(bytes, 0, bytes.Length);
+        }
+        using (var response = (HttpWebResponse)request.GetResponse())
+        {
+            if ((int)response.StatusCode < 200 || (int)response.StatusCode >= 300)
+                throw new InvalidOperationException("Unexpected HTTP response.");
+            using (var reader = new StreamReader(response.GetResponseStream()))
+            {
+                var output = new StringBuilder();
+                char[] buffer = new char[4096];
+                int count;
+                while ((count = reader.Read(buffer, 0, buffer.Length)) > 0)
+                {
+                    output.Append(buffer, 0, count);
+                    if (output.Length > 16 * 1024 * 1024) throw new InvalidOperationException("JSON response too large.");
+                }
+                if (method == "DELETE" && output.Length == 0) return new Dictionary<string, object>();
+                var parsed = Json.DeserializeObject(output.ToString()) as Dictionary<string, object>;
+                if (parsed == null) throw new InvalidOperationException("Invalid JSON object.");
+                return parsed;
+            }
+        }
+    }
+
+    static string AiArchitecture()
+    {
+        string arch = Environment.GetEnvironmentVariable("PROCESSOR_ARCHITEW6432") ??
+            Environment.GetEnvironmentVariable("PROCESSOR_ARCHITECTURE") ?? "";
+        if (arch.Equals("AMD64", StringComparison.OrdinalIgnoreCase)) return "x64";
+        if (arch.Equals("ARM64", StringComparison.OrdinalIgnoreCase)) return "arm64";
+        throw new InvalidOperationException("Unsupported Windows architecture: " + arch);
+    }
+
+    static void AiExtract(string archive, string root)
+    {
+        using (var zip = ZipFile.OpenRead(archive))
+        {
+            foreach (var entry in zip.Entries)
+            {
+                if (String.IsNullOrEmpty(entry.FullName)) continue;
+                string target = AiContained(root, entry.FullName.Replace('/', '\\'));
+                if (entry.FullName.EndsWith("/") || entry.FullName.EndsWith("\\"))
+                {
+                    Directory.CreateDirectory(target);
+                    continue;
+                }
+                Directory.CreateDirectory(Path.GetDirectoryName(target));
+                using (var input = entry.Open())
+                using (var output = new FileStream(target, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                    input.CopyTo(output);
+            }
+        }
+    }
+
+    static void AiRequireStopped(string id)
+    {
+        // Do not terminate existing clients, services, or independent installations.
+        var processes = Process.GetProcessesByName(id);
+        try {
+            if (processes.Length != 0) throw new InvalidOperationException("Close " + id + " and its native server before package maintenance.");
+        } finally { foreach (var process in processes) process.Dispose(); }
+    }
+
+    static int AiPackageChange(string id, string action)
+    {
+        AiRequireUser();
+        string root = AiPackageRoot(id);
+        AiNoReparse(AiRoot);
+        Directory.CreateDirectory(AiRoot);
+        AiNoReparse(Path.Combine(AiRoot, ".maintenance.lock"));
+        using (var packageLock = new FileStream(Path.Combine(AiRoot, ".maintenance.lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None))
+        {
+            var previous = AiOwned(id);
+            if (action == "install" && (previous != null || !String.IsNullOrEmpty(AiIndependent(id)) || AiIndependentShim(id)))
+                throw new InvalidOperationException("Already installed or independently detected; no new installation performed.");
+            if (action != "install" && previous == null)
+                throw new InvalidOperationException("WGDot does not own this installation.");
+            if (action == "uninstall")
+            {
+                if (!AiConfirm("Remove only verified WGDot-owned " + id + " binaries? Configuration, models and sessions remain")) return 0;
+                AiRequireStopped(id);
+                AiOwned(id);
+                string retired = root + ".removed-" + Guid.NewGuid().ToString("N");
+                Directory.Move(root, retired);
+                AiRemoveNativePath(id);
+                if (id == "opencode") AiRemoveShortcut();
+                Console.WriteLine("Uninstalled from WGDot. Retained recovery copy: " + retired);
+                return 0;
+            }
+            if (action != "install" && action != "update") throw new ArgumentException("Invalid package action.");
+            string arch = AiArchitecture();
+            string upstream = id == "opencode" ? "anomalyco/opencode" : "ollama/ollama";
+            if (id == "ollama" && arch != "x64")
+                throw new InvalidOperationException("WGDot currently supports the verified x64 Ollama archive only. Use the official Windows installation instructions for other architectures.");
+            Console.WriteLine("Checking official release metadata (no installation yet)...");
+            var release = AiJsonRequest("https://api.github.com/repos/" + upstream + "/releases/latest", "GET", null, 30000);
+            string tag = GetString(release, "tag_name");
+            if (!Regex.IsMatch(tag, @"^v[0-9]+\.[0-9]+\.[0-9]+$") ||
+                GetBool(release, "draft") || GetBool(release, "prerelease") ||
+                (id == "opencode" && !tag.StartsWith("v2.", StringComparison.Ordinal)))
+                throw new InvalidOperationException("Latest official release is not a supported stable version.");
+            string version = tag.Substring(1);
+            bool rocm = id=="ollama" && previous!=null && GetBool(previous,"rocm");
+            if(id=="ollama" && !rocm && AiGpus().Any(x=>x.Vendor==0x1002 && x.DedicatedVideo.ToUInt64()>=3UL*1073741824UL))
+                rocm=AiConfirm("Include official AMD ROCm libraries? Larger download; use only with a supported driver");
+            if (previous != null && new Version(version).CompareTo(new Version(GetString(previous, "version"))) <= 0 &&
+                !(rocm && !GetBool(previous,"rocm") && version==GetString(previous,"version")))
+            { Console.WriteLine("No newer supported official release."); return 0; }
+            string assetName = id == "opencode" ?
+                (arch == "x64" ? "opencode-windows-x64-baseline.zip" : "opencode-windows-arm64.zip") :
+                "ollama-windows-amd64.zip";
+            var asset = GetList(release, "assets").Select(AsDictionary).SingleOrDefault(x => GetString(x, "name") == assetName);
+            if (asset == null) throw new InvalidOperationException("Official archive not present: " + assetName);
+            string digest = GetString(asset, "digest");
+            string url = "https://github.com/" + upstream + "/releases/download/" + tag + "/" + assetName;
+            if (!Regex.IsMatch(digest, "^sha256:[a-fA-F0-9]{64}$") || GetString(asset, "browser_download_url") != url)
+                throw new InvalidOperationException("Official archive identity or published SHA-256 missing.");
+            if (!AiConfirm(action + " " + id + " " + version + " for " + arch + " (software approval required; no model download or service start)")) return 0;
+            AiRequireStopped(id);
+            string stage = Path.Combine(AiRoot, ".stage-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(stage);
+            try
+            {
+                string archive = Path.Combine(stage, assetName);
+                string winget = FindWingetExe();
+                bool downloaded = false;
+                if (id == "opencode" && !String.IsNullOrEmpty(winget))
+                {
+                    string[] exact = { "--id", AiOpenCodeId, "--exact", "--version", version, "--source", "winget", "--architecture", arch, "--disable-interactivity" };
+                    var probe = RunWithTimeout(winget, AiArguments(new[] { "show" }.Concat(exact)), null, 30000);
+                    if (probe.ExitCode == 0)
+                    {
+                        Console.WriteLine("Downloading exact WinGet package...");
+                        string download = Path.Combine(stage, "winget");
+                        Directory.CreateDirectory(download);
+                        AiRequireSuccess(AiRun(winget, new[] { "download" }.Concat(exact).Concat(new[] {
+                            "--download-directory", download, "--skip-dependencies" }).ToArray()));
+                        var allowedDigests=new HashSet<string>(StringComparer.OrdinalIgnoreCase){digest.Substring(7)};
+                        if(arch=="x64")
+                        {
+                            var standard=GetList(release,"assets").Select(AsDictionary).SingleOrDefault(x=>GetString(x,"name")=="opencode-windows-x64.zip");
+                            if(standard!=null && GetString(standard,"browser_download_url")=="https://github.com/"+upstream+"/releases/download/"+tag+"/opencode-windows-x64.zip" &&
+                                Regex.IsMatch(GetString(standard,"digest"),"^sha256:[a-fA-F0-9]{64}$"))allowedDigests.Add(GetString(standard,"digest").Substring(7));
+                        }
+                        string[] matches=Directory.GetFiles(download,"*.zip",SearchOption.AllDirectories).Where(x=>allowedDigests.Contains(Sha256OrNull(x))).ToArray();
+                        if(matches.Length!=1)throw new InvalidOperationException("WinGet archive did not match an official release digest.");
+                        digest="sha256:"+Sha256OrNull(matches[0]);
+                        File.Move(matches[0],archive);
+                        downloaded = true;
+                    }
+                    else if (probe.TimedOut || (probe.ExitCode != unchecked((int)0x8A150014) &&
+                        probe.ExitCode != unchecked((int)0x8A150017) && probe.ExitCode != unchecked((int)0x8A150010)))
+                        throw new InvalidOperationException("WinGet lookup failed ("+probe.ExitCode.ToString("X8")+"); no standalone fallback after an ambiguous error.");
+                }
+                if (!downloaded)
+                {
+                    if (!AiConfirm("Download the official standalone archive directly from " + upstream + "? Do not continue if organizational policy requires WinGet")) return 0;
+                    using (var client = new WebClient())
+                    {
+                        client.Headers[HttpRequestHeader.UserAgent] = "WGDot-AI";
+                        client.DownloadFile(url, archive);
+                    }
+                }
+                if (!String.Equals(Sha256OrNull(archive), digest.Substring(7), StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidOperationException("Official archive SHA-256 mismatch.");
+                string payload = Path.Combine(stage, "payload");
+                Directory.CreateDirectory(payload);
+                AiExtract(archive, payload);
+                if(rocm)
+                {
+                    string name="ollama-windows-amd64-rocm.zip";
+                    var extra=GetList(release,"assets").Select(AsDictionary).SingleOrDefault(x=>GetString(x,"name")==name);
+                    string extraUrl="https://github.com/"+upstream+"/releases/download/"+tag+"/"+name;
+                    string extraHash=extra==null?"":GetString(extra,"digest");
+                    if(extra==null || GetString(extra,"browser_download_url")!=extraUrl || !Regex.IsMatch(extraHash,"^sha256:[0-9a-fA-F]{64}$"))
+                        throw new InvalidOperationException("Verified ROCm archive metadata unavailable.");
+                    Console.WriteLine("Downloading matching ROCm package...");
+                    string extraArchive=Path.Combine(stage,name);
+                    using(var client=new WebClient()){client.Headers[HttpRequestHeader.UserAgent]="WGDot-AI";client.DownloadFile(extraUrl,extraArchive);}
+                    if(!String.Equals(Sha256OrNull(extraArchive),extraHash.Substring(7),StringComparison.OrdinalIgnoreCase))
+                        throw new InvalidOperationException("ROCm archive digest mismatch.");
+                    AiExtract(extraArchive,payload);
+                }
+                string exe = Directory.GetFiles(payload, id + ".exe", SearchOption.AllDirectories).Single();
+                string relative = exe.Substring(payload.Length + 1);
+                var inventory = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
+                AiTree(payload, payload, inventory, false);
+                WriteJson(Path.Combine(payload, ".wgdot-package.json"), new Dictionary<string, object> {
+                    {"package", id}, {"version", version}, {"exe", relative}, {"archiveSha256", digest.Substring(7)}, {"rocm",rocm}, {"files", inventory}
+                });
+                if (!IsWindowsExecutableFile(exe)) throw new InvalidOperationException("Staged executable is not a Windows PE file.");
+                if (id == "opencode" && AiVersion(exe) != version)
+                    throw new InvalidOperationException("Staged OpenCode version did not match the release.");
+                AiRequireStopped(id);
+                string backup = null;
+                if (previous != null)
+                {
+                    AiOwned(id);
+                    backup = root + ".previous-" + Guid.NewGuid().ToString("N");
+                    Directory.Move(root, backup);
+                }
+                try { Directory.Move(payload, root); }
+                catch
+                {
+                    if (backup != null && !Directory.Exists(root)) Directory.Move(backup, root);
+                    throw;
+                }
+                AiOwned(id);
+                Console.WriteLine("Verified package deployed: " + root);
+                if (backup != null) Console.WriteLine("Previous version retained at " + backup);
+                if (id == "opencode")
+                {
+                    AiDefaultTheme(AiOpenCode());
+                    AiShortcut();
+                }
+                AiRegisterNativePath(id);
+                return 0;
+            }
+            finally { SafeDeleteDirectory(stage); }
+        }
+    }
+
+    static string AiConfigDirectory(string exe)
+    {
+        if (!String.IsNullOrEmpty(TestRootOverride)) throw new InvalidOperationException("Live OpenCode config access disabled under isolated test root.");
+        var result = RunWithTimeout(exe, "debug paths config", null, 15000);
+        string path = (result.StdOut ?? "").Trim();
+        if (result.ExitCode != 0 || result.TimedOut || path.IndexOfAny(new[] {'\r', '\n'}) >= 0 ||
+            !Path.IsPathRooted(path) || String.IsNullOrEmpty(Path.GetDirectoryName(path)))
+            throw new InvalidOperationException("Native OpenCode configuration path could not be verified.");
+        AiNoReparse(path);
+        return path;
+    }
+
+    static void AiCreateJson(string file, object data)
+    {
+        AiNoReparse(file);
+        Directory.CreateDirectory(Path.GetDirectoryName(file));
+        using (var stream = new FileStream(file, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+        using (var writer = new StreamWriter(stream, new UTF8Encoding(false))) writer.Write(Json.Serialize(data));
+    }
+
+    static void AiDefaultTheme(string exe)
+    {
+        try
+        {
+            string dir = AiConfigDirectory(exe);
+            foreach(string name in new[]{"cli.json","cli.jsonc","tui.json","tui.jsonc","opencode.json","opencode.jsonc"})
+            {string path=Path.Combine(dir,name);AiNoReparse(path);if(File.Exists(path))return;}
+            AiCreateJson(Path.Combine(dir, "cli.json"), new Dictionary<string, object> {
+                {"theme", new Dictionary<string, object> {{"name", "system"}, {"mode", "system"}}}
+            });
+        }
+        catch (Exception ex) { Console.WriteLine("Theme not changed: " + ex.Message + ". Use native /themes."); }
+    }
+
+    static string AiShortcutPath()
+    {
+        return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Programs), "OpenCode (WGDot).lnk");
+    }
+
+    static string AiShortcutReceipt() { return Path.Combine(AiRoot, "shortcut.sha256"); }
+
+    static void AiShortcut()
+    {
+        string client=AiOpenCode();
+        if(!String.IsNullOrEmpty(TestRootOverride)){Console.WriteLine("Start menu registration skipped under isolated test root.");return;}
+        string link=AiShortcutPath(), receipt=AiShortcutReceipt();
+        AiNoReparse(link);AiNoReparse(receipt);
+        string prior=Sha256OrNull(link);
+        if(prior!=null && (!File.Exists(receipt)||!String.Equals(File.ReadAllText(receipt).Trim(),prior,StringComparison.OrdinalIgnoreCase)))
+        {Console.WriteLine("Existing user Start menu entry preserved: "+link);return;}
+        string installed=Path.Combine(BinRoot,"wgdotw.exe");
+        if(!File.Exists(installed))throw new InvalidOperationException("Install WGDot runtime before registering a launcher.");
+        Directory.CreateDirectory(Path.GetDirectoryName(link));
+        string temp=Path.Combine(Path.GetDirectoryName(link),".wgdot-"+Guid.NewGuid().ToString("N")+".lnk");
+        object shell=null, shortcut=null;
+        try
+        {
+            shell=Activator.CreateInstance(Type.GetTypeFromProgID("WScript.Shell"));
+            shortcut=shell.GetType().InvokeMember("CreateShortcut",System.Reflection.BindingFlags.InvokeMethod,null,shell,new object[]{temp});
+            shortcut.GetType().InvokeMember("TargetPath",System.Reflection.BindingFlags.SetProperty,null,shortcut,new object[]{installed});
+            shortcut.GetType().InvokeMember("Arguments",System.Reflection.BindingFlags.SetProperty,null,shortcut,new object[]{"ai-window-open"});
+            shortcut.GetType().InvokeMember("WorkingDirectory",System.Reflection.BindingFlags.SetProperty,null,shortcut,new object[]{Environment.GetFolderPath(Environment.SpecialFolder.UserProfile)});
+            shortcut.GetType().InvokeMember("IconLocation",System.Reflection.BindingFlags.SetProperty,null,shortcut,new object[]{client+",0"});
+            shortcut.GetType().InvokeMember("Save",System.Reflection.BindingFlags.InvokeMethod,null,shortcut,new object[0]);
+            if(!String.Equals(prior,Sha256OrNull(link),StringComparison.OrdinalIgnoreCase))throw new InvalidOperationException("Start menu entry changed; preserved.");
+            if(prior==null)File.Move(temp,link);else File.Replace(temp,link,null);
+            Directory.CreateDirectory(AiRoot);
+            WriteTextAtomic(receipt,Sha256OrNull(link));
+            Console.WriteLine("Registered "+link);
+        }
+        finally
+        {
+            if(shortcut!=null)Marshal.ReleaseComObject(shortcut);
+            if(shell!=null)Marshal.ReleaseComObject(shell);
+            SafeDeleteFile(temp);
+        }
+    }
+
+    static void AiRemoveShortcut()
+    {
+        if (!String.IsNullOrEmpty(TestRootOverride)) return;
+        string link = AiShortcutPath(), receipt = AiShortcutReceipt();
+        AiNoReparse(link); AiNoReparse(receipt);
+        if (File.Exists(link) && File.Exists(receipt) &&
+            String.Equals(File.ReadAllText(receipt).Trim(), Sha256OrNull(link), StringComparison.OrdinalIgnoreCase))
+        { File.Delete(link); File.Delete(receipt); }
+    }
+
+    static string AiEndpoint(string raw)
+    {
+        Uri uri;
+        if (String.IsNullOrWhiteSpace(raw) || raw.Any(Char.IsWhiteSpace) || raw.IndexOf('\\') >= 0 ||
+            !Uri.TryCreate(raw, UriKind.Absolute, out uri) ||
+            (uri.Scheme != "http" && uri.Scheme != "https") || !String.IsNullOrEmpty(uri.UserInfo) ||
+            !String.IsNullOrEmpty(uri.Query) || !String.IsNullOrEmpty(uri.Fragment) ||
+            (uri.AbsolutePath != "/" && uri.AbsolutePath != "/v1" && uri.AbsolutePath != "/v1/"))
+            throw new ArgumentException("Use an HTTP(S) server origin without credentials, path, query or fragment.");
+        return uri.GetLeftPart(UriPartial.Authority);
+    }
+
+    static Dictionary<string, object> AiParseConfig(string raw)
+    {
+        // JavaScriptSerializer accepts duplicate keys. Reject them before rewriting
+        // any user-owned file; do not strip comments, JSONC or unknown syntax.
+        var scopes = new Stack<HashSet<string>>();
+        for (int i=0; i<raw.Length; i++)
+        {
+            char c=raw[i];
+            if (c=='{') scopes.Push(new HashSet<string>(StringComparer.Ordinal));
+            else if(c=='[') scopes.Push(null);
+            else if(c=='}' || c==']')
+            {
+                if(scopes.Count==0 || ((c=='}') != (scopes.Peek()!=null))) throw new InvalidOperationException("Invalid JSON nesting.");
+                scopes.Pop();
+            }
+            else if(c=='"')
+            {
+                int start=i++;
+                for(;i<raw.Length && raw[i]!='"';i++) if(raw[i]=='\\') i++;
+                if(i>=raw.Length) throw new InvalidOperationException("Invalid JSON string.");
+                int after=i+1;
+                while(after<raw.Length && Char.IsWhiteSpace(raw[after])) after++;
+                if(after<raw.Length && raw[after]==':')
+                {
+                    if(scopes.Count==0 || scopes.Peek()==null ||
+                        !scopes.Peek().Add(Json.Deserialize<string>(raw.Substring(start,i-start+1))))
+                        throw new InvalidOperationException("Duplicate or invalid JSON property; configuration preserved.");
+                }
+            }
+            else if(c=='/' || c=='\'') throw new InvalidOperationException("Nonstandard JSON; use native configuration.");
+        }
+        if(scopes.Count!=0) throw new InvalidOperationException("Incomplete JSON.");
+        var parsed=Json.DeserializeObject(raw) as Dictionary<string,object>;
+        if(parsed==null) throw new InvalidOperationException("Configuration is not a JSON object.");
+        return parsed;
+    }
+
+    static Dictionary<string,object> AiMember(Dictionary<string,object> parent,string key)
+    {
+        object value;
+        if(!parent.TryGetValue(key,out value)) return new Dictionary<string,object>();
+        var child=value as Dictionary<string,object>;
+        if(child==null) throw new InvalidOperationException("Unsupported OpenCode configuration member: "+key);
+        return child;
+    }
+
+    static string AiConfigPath()
+    {
+        string dir=AiConfigDirectory(AiOpenCode());
+        string json=Path.Combine(dir,"opencode.json"), jsonc=Path.Combine(dir,"opencode.jsonc");
+        AiNoReparse(json); AiNoReparse(jsonc);
+        if(File.Exists(jsonc)) throw new InvalidOperationException("Existing JSONC configuration preserved; use native OpenCode configuration.");
+        return json;
+    }
+
+    static Dictionary<string,object> AiReadConfig(string path)
+    {
+        AiNoReparse(path);
+        var data=File.Exists(path) ? AiParseConfig(File.ReadAllText(path,new UTF8Encoding(false,true))) : new Dictionary<string,object>();
+        if(data.ContainsKey("provider")) throw new InvalidOperationException("Legacy OpenCode configuration; migrate natively first.");
+        return data;
+    }
+
+    static string AiEndpointFromConfig(Dictionary<string,object> config, bool requireSimple)
+    {
+        var ollama=AiMember(AiMember(config,"providers"),"ollama");
+        var settings=AiMember(ollama,"settings");
+        if(requireSimple && (ollama.Keys.Any(x=>x!="settings") || settings.Keys.Any(x=>x!="baseURL")))
+            throw new InvalidOperationException("Custom or authenticated Ollama configuration requires native tooling.");
+        object raw;
+        if(!settings.TryGetValue("baseURL",out raw)) return AiLocalEndpoint;
+        if(!(raw is string)) throw new InvalidOperationException("Custom Ollama endpoint requires native tooling.");
+        return AiEndpoint((string)raw);
+    }
+
+    static string AiConfiguredEndpoint()
+    {
+        return AiEndpointFromConfig(AiReadConfig(AiConfigPath()),true);
+    }
+
+    static void AiWriteConfig(string path, Dictionary<string,object> data, string priorHash)
+    {
+        string other=Path.Combine(Path.GetDirectoryName(path),"opencode.jsonc");
+        AiNoReparse(path); AiNoReparse(other);
+        if(File.Exists(other) || !String.Equals(priorHash,Sha256OrNull(path),StringComparison.OrdinalIgnoreCase))
+            throw new InvalidOperationException("Configuration changed; no replacement performed.");
+        if(priorHash==null) AiCreateJson(path,data);
+        else
+        {
+            string temp=path+".wgdot-"+Guid.NewGuid().ToString("N");
+            try
+            {
+                AiCreateJson(temp,data);
+                AiNoReparse(path); AiNoReparse(other);
+                if(File.Exists(other) || !String.Equals(priorHash,Sha256OrNull(path),StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidOperationException("Configuration changed; no replacement performed.");
+                File.Replace(temp,path,path+".wgdot-backup-"+Guid.NewGuid().ToString("N"));
+            }
+            finally { SafeDeleteFile(temp); }
+        }
+    }
+
+    static bool AiConfigure(string endpoint, string model)
+    {
+        string path=AiConfigPath(), priorHash=Sha256OrNull(path);
+        var config=AiReadConfig(path);
+        string current=AiEndpointFromConfig(config,true), selected=AiEndpoint(endpoint);
+        if(!String.IsNullOrEmpty(model) && current!=selected)
+            throw new InvalidOperationException("Ollama endpoint changed while selecting the model; retry.");
+        if(String.IsNullOrEmpty(model))
+        {
+            var providers=AiMember(config,"providers");
+            var ollama=AiMember(providers,"ollama");
+            var settings=AiMember(ollama,"settings");
+            settings["baseURL"]=selected+"/v1";
+            ollama["settings"]=settings; providers["ollama"]=ollama; config["providers"]=providers;
+        }
+        else config["model"]="ollama/"+AiModelName(model);
+        if(!AiConfirm(String.IsNullOrEmpty(model) ? "Set global Ollama endpoint to "+selected+"? Remote providers receive project data when used" :
+            "Set "+model+" as the global default model?")) return false;
+        AiWriteConfig(path,config,priorHash);
+        Console.WriteLine("Global configuration updated. Other settings and project/system precedence preserved.");
+        return true;
+    }
+
+    static string AiModelName(string name)
+    {
+        if (String.IsNullOrWhiteSpace(name) || name.Length > 240 || !Regex.IsMatch(name, @"^[A-Za-z0-9][A-Za-z0-9._/-]*(:[A-Za-z0-9._-]+)?$") ||
+            name.Contains("..") || name.Contains("//") || name.EndsWith("/"))
+            throw new ArgumentException("Invalid model name.");
+        return name;
+    }
+
+    static string AiEndpointForAction()
+    {
+        string endpoint = AiConfiguredEndpoint();
+        if (!new Uri(endpoint).IsLoopback && !AiConfirm("Contact remote Ollama server " + endpoint + " (requires trusted network and approval)"))
+            throw new InvalidOperationException("Remote action cancelled.");
+        return endpoint;
+    }
+
+    static List<Dictionary<string, object>> AiModels(string endpoint)
+    {
+        return GetList(AiJsonRequest(endpoint + "/api/tags", "GET", null, 15000), "models").Select(AsDictionary).ToList();
+    }
+
+    static void AiBrowseModels(string library)
+    {
+        if(library=="ollama") {OpenUrl("https://ollama.com/library");return;}
+        if(library=="huggingface") {OpenUrl("https://huggingface.co/models?library=gguf");return;}
+        if(library=="hf-help") {OpenUrl("https://huggingface.co/docs/hub/ollama");return;}
+        if(library!="")throw new ArgumentException("Choose ollama, huggingface or hf-help.");
+        int choice=ReadGroupedChoice("ai-libraries","Model libraries (remote availability, not downloaded models)",new List<string>{
+            "Ollama library","Hugging Face GGUF","Hugging Face / Ollama instructions","Back"},0,null);
+        if(choice>=0&&choice<3)AiBrowseModels(new[]{"ollama","huggingface","hf-help"}[choice]);
+    }
+
+    static bool AiTestModel(string endpoint,string name,string purpose,int context)
+    {
+        var info=AiJsonRequest(endpoint+"/api/show","POST",new Dictionary<string,object>{{"model",name}},15000);
+        var caps=GetStringList(info,"capabilities");
+        if(!caps.Contains("completion") || (purpose=="coding"&&!caps.Contains("tools")) || (purpose=="vision"&&!caps.Contains("vision")))
+            throw new InvalidOperationException("Model does not advertise the required capabilities.");
+        if(!AiConfirm("Send a fixed synthetic inference test to "+endpoint+" (no project data)"))return false;
+        var options=new Dictionary<string,object>{{"num_predict",128}};
+        if(context>0)options["num_ctx"]=context;
+        Console.WriteLine("Testing exact installed model "+name+"...");
+        var response=AiJsonRequest(endpoint+"/api/generate","POST",new Dictionary<string,object>{
+            {"model",name},{"prompt","Reply with the word OK."},{"stream",false},{"options",options}},300000);
+        if(response.ContainsKey("error") || !GetBool(response,"done") || AiBytes(response,"eval_count")==0 ||
+            String.IsNullOrWhiteSpace(GetString(response,"response")))
+            throw new InvalidOperationException("Inference did not return a completed conversational response.");
+        Console.WriteLine("Inference returned: "+GetString(response,"response"));
+        Console.WriteLine("Evaluation count: "+GetString(response,"eval_count"));
+        var loaded=GetList(AiJsonRequest(endpoint+"/api/ps","GET",null,15000),"models").Select(AsDictionary)
+            .FirstOrDefault(x=>GetString(x,"name")==name);
+        if(loaded!=null)
+        {
+            Console.WriteLine("Observed context: "+GetString(loaded,"context_length")+" | Allocated bytes: "+GetString(loaded,"size")+
+                " | VRAM bytes: "+GetString(loaded,"size_vram"));
+            if(context>0&&AiBytes(loaded,"context_length")<context)throw new InvalidOperationException("Requested context was not verified.");
+        }
+        else if(context>0)throw new InvalidOperationException("Loaded-model context/allocation could not be verified.");
+        return true;
+    }
+
+    static string AiPullModel(string endpoint,string name)
+    {
+        if(!AiConfirm("Download exact model "+name+" on "+endpoint+"? Check model license and storage first"))return null;
+        Console.WriteLine("Downloading; completion is verified against server inventory.");
+        var response=AiJsonRequest(endpoint+"/api/pull","POST",new Dictionary<string,object>{{"model",name},{"stream",false}},3600000);
+        if(GetString(response,"status")!="success")throw new InvalidOperationException("Model download not confirmed.");
+        var exact=AiModels(endpoint).FirstOrDefault(x=>GetString(x,"name")==name||GetString(x,"name")==name+":latest");
+        if(exact==null)throw new InvalidOperationException("Download reported success but exact model inventory could not be confirmed.");
+        Console.WriteLine("Download confirmed: "+GetString(exact,"name"));
+        return GetString(exact,"name");
+    }
+
+    static int AiModelAction(string[] args)
+    {
+        if(args.Length==0){AiModelMenu();return 0;}
+        if(args[0]=="browse")
+        {
+            if(args.Length>2)throw new ArgumentException("Usage: wgdot ai models browse [ollama|huggingface]");
+            AiBrowseModels(args.Length==2?args[1]:"");return 0;
+        }
+        return AiModelActionAt(AiEndpointForAction(),args,false);
+    }
+
+    static int AiModelActionAt(string endpoint,string[] args,bool offerDefault)
+    {
+        if(AiConfiguredEndpoint()!=endpoint)throw new InvalidOperationException("Configured endpoint changed; select the server again.");
+        string action=args[0];
+        if(action=="loaded")
+        {
+            if(args.Length!=1)throw new ArgumentException("Usage: wgdot ai models loaded");
+            Console.WriteLine(Json.Serialize(AiJsonRequest(endpoint+"/api/ps","GET",null,15000)));return 0;
+        }
+        var models=AiModels(endpoint);
+        if(action=="list")
+        {
+            if(args.Length!=1)throw new ArgumentException("Usage: wgdot ai models list");
+            Console.WriteLine((new Uri(endpoint).IsLoopback?"Locally downloaded":"Downloaded on remote server")+" models at "+endpoint);
+            foreach(var item in models)Console.WriteLine(GetString(item,"name")+"  "+GetString(item,"size")+" bytes");
+            return 0;
+        }
+        if(args.Length!=2)throw new ArgumentException("Specify one exact model name.");
+        string name=AiModelName(action=="pull-hf"?"hf.co/"+args[1]:args[1]);
+        if(action=="pull-hf"&&!Regex.IsMatch(args[1],@"^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*:[A-Za-z0-9._-]+$"))
+            throw new ArgumentException("Specify an exact Hugging Face OWNER/REPO:QUANTIZATION.");
+        if(action=="pull"||action=="pull-hf")
+        {
+            string downloaded=AiPullModel(endpoint,name);
+            if(downloaded!=null&&offerDefault)AiConfigure(endpoint,downloaded);
+            return 0;
+        }
+        if(!models.Any(x=>GetString(x,"name")==name))throw new InvalidOperationException("Model not found in this server's downloaded inventory.");
+        if(action=="select"){AiConfigure(endpoint,name);return 0;}
+        if(action=="remove")
+        {
+            if(AiConfirm("Remove exact model "+name+" from "+endpoint))
+            {
+                AiJsonRequest(endpoint+"/api/delete","DELETE",new Dictionary<string,object>{{"model",name}},60000);
+                if(AiModels(endpoint).Any(x=>GetString(x,"name")==name))throw new InvalidOperationException("Removal not confirmed by server inventory.");
+                Console.WriteLine("Removal confirmed by server inventory.");
+            }
+            return 0;
+        }
+        if(action=="unload")
+        {
+            if(!AiConfirm("Unload "+name+" from inference memory (downloaded files retained)"))return 0;
+            var response=AiJsonRequest(endpoint+"/api/generate","POST",new Dictionary<string,object>{{"model",name},{"keep_alive",0},{"stream",false}},60000);
+            if(!GetBool(response,"done"))throw new InvalidOperationException("Unload not confirmed.");
+            var loaded=GetList(AiJsonRequest(endpoint+"/api/ps","GET",null,15000),"models").Select(AsDictionary);
+            if(loaded.Any(x=>GetString(x,"name")==name))throw new InvalidOperationException("Model remains loaded.");
+            Console.WriteLine("Model unloaded.");return 0;
+        }
+        if(action=="show"){Console.WriteLine(Json.Serialize(AiJsonRequest(endpoint+"/api/show","POST",new Dictionary<string,object>{{"model",name}},15000)));return 0;}
+        if(action=="test"){AiTestModel(endpoint,name,"chat",0);return 0;}
+        throw new ArgumentException("Unknown model action.");
+    }
+
+    static void AiModelMenu()
+    {
+        while(true)
+        {
+            int choice=ReadGroupedChoice("ai-models","Manage models",new List<string>{
+                "List downloaded models","Browse model libraries","Download Ollama model","Download Hugging Face GGUF",
+                "Inspect downloaded model","Select default model","List loaded models","Unload model","Remove downloaded model","Test inference","Back"},0,null);
+            if(choice<0||choice==10)return;
+            try
+            {
+                if(choice==1){AiBrowseModels("");continue;}
+                string endpoint=AiEndpointForAction();
+                string[] actions={"list","browse","pull","pull-hf","show","select","loaded","unload","remove","test"};
+                if(choice==0||choice==6)AiModelActionAt(endpoint,new[]{actions[choice]},false);
+                else if(choice==2||choice==3)AiModelActionAt(endpoint,new[]{actions[choice],AiInput(choice==3?"OWNER/REPO:QUANT":"Model:tag")},true);
+                else
+                {
+                    var names=AiModels(endpoint).Select(x=>GetString(x,"name")).Where(x=>!String.IsNullOrEmpty(x)).ToList();
+                    names.Add("Back");
+                    int selected=ReadGroupedChoice(null,"Select downloaded model",names,0,null);
+                    if(selected>=0&&selected<names.Count-1)AiModelActionAt(endpoint,new[]{actions[choice],names[selected]},false);
+                }
+            }
+            catch(Exception ex){Console.WriteLine(ex.Message);}
+            Pause();
+        }
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct AiMemoryStatus
+    {
+        public uint Length, Load;
+        public ulong TotalPhysical, AvailablePhysical, TotalPage, AvailablePage, TotalVirtual, AvailableVirtual, AvailableExtended;
+    }
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool GlobalMemoryStatusEx(ref AiMemoryStatus buffer);
+
+    [StructLayout(LayoutKind.Sequential,CharSet=CharSet.Unicode)]
+    struct AiDxgiDescription
+    {
+        [MarshalAs(UnmanagedType.ByValTStr,SizeConst=128)] public string Name;
+        public uint Vendor,Device,Subsystem,Revision;
+        public UIntPtr DedicatedVideo,DedicatedSystem,SharedSystem;
+        public uint LuidLow;
+        public int LuidHigh;
+        public uint Flags;
+    }
+    [DllImport("dxgi.dll")]
+    static extern int CreateDXGIFactory1(ref Guid iid,out IntPtr factory);
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    delegate int AiEnumAdapter(IntPtr factory,uint index,out IntPtr adapter);
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    delegate int AiGetAdapterDesc(IntPtr adapter,out AiDxgiDescription description);
+
+    static IntPtr AiComSlot(IntPtr instance,int slot)
+    {
+        return Marshal.ReadIntPtr(Marshal.ReadIntPtr(instance),slot*IntPtr.Size);
+    }
+
+    static List<AiDxgiDescription> AiGpus()
+    {
+        var rows=new List<AiDxgiDescription>();
+        IntPtr factory=IntPtr.Zero;
+        try
+        {
+            Guid iid=new Guid("770aae78-f26f-4dba-a829-253c83d1b387"); // IDXGIFactory1
+            if(CreateDXGIFactory1(ref iid,out factory)<0 || factory==IntPtr.Zero) return rows;
+            // IDXGIFactory1::EnumAdapters1, IDXGIAdapter1::GetDesc1.
+            var enumerate=(AiEnumAdapter)Marshal.GetDelegateForFunctionPointer(AiComSlot(factory,12),typeof(AiEnumAdapter));
+            for(uint index=0;index<64;index++)
+            {
+                IntPtr adapter;
+                if(enumerate(factory,index,out adapter)<0 || adapter==IntPtr.Zero) break;
+                try
+                {
+                    var get=(AiGetAdapterDesc)Marshal.GetDelegateForFunctionPointer(AiComSlot(adapter,10),typeof(AiGetAdapterDesc));
+                    AiDxgiDescription desc;
+                    if(get(adapter,out desc)>=0 && (desc.Flags&3)==0) rows.Add(desc);
+                }
+                finally { Marshal.Release(adapter); }
+            }
+        }
+        catch (Exception) { }
+        finally { if(factory!=IntPtr.Zero) Marshal.Release(factory); }
+        return rows;
+    }
+
+    sealed class AiModelEstimate
+    {
+        public string Name;
+        public long Bytes;
+        public int Coding,Chat,Vision;
+        public bool Installed;
+        public int Context;
+        public double Required;
+        public string Fit;
+        public int Score,Tier;
+    }
+
+    static List<AiModelEstimate> AiCatalog()
+    {
+        // Awtarchy v4.6.0 catalog, official Ollama library size estimates.
+        return new List<AiModelEstimate> {
+            new AiModelEstimate{Name="qwen3.5:0.8b",Bytes=1300000000L,Coding=0,Chat=10,Vision=10},
+            new AiModelEstimate{Name="qwen3.5:2b",Bytes=3100000000L,Coding=15,Chat=25,Vision=25},
+            new AiModelEstimate{Name="qwen3.5:4b",Bytes=4000000000L,Coding=45,Chat=55,Vision=55},
+            new AiModelEstimate{Name="qwen3.5:9b",Bytes=7600000000L,Coding=80,Chat=85,Vision=85},
+            new AiModelEstimate{Name="qwen3:1.7b",Bytes=1400000000L,Coding=10,Chat=20},
+            new AiModelEstimate{Name="qwen3:4b",Bytes=2500000000L,Coding=35,Chat=45},
+            new AiModelEstimate{Name="qwen3:8b",Bytes=5200000000L,Coding=60,Chat=70},
+            new AiModelEstimate{Name="qwen3:14b",Bytes=9300000000L,Coding=70,Chat=80},
+            new AiModelEstimate{Name="devstral-small-2:24b",Bytes=15000000000L,Coding=100,Chat=55,Vision=60},
+            new AiModelEstimate{Name="qwen3-coder:30b",Bytes=19000000000L,Coding=105,Chat=45},
+            new AiModelEstimate{Name="qwen3.5:27b",Bytes=20000000000L,Coding=90,Chat=100,Vision=100}
+        };
+    }
+
+    static long AiBytes(Dictionary<string,object> data,string key)
+    {
+        long result;
+        return Int64.TryParse(GetString(data,key),NumberStyles.Integer,CultureInfo.InvariantCulture,out result) && result>0 ? result : 0;
+    }
+
+    static List<AiModelEstimate> AiRecommendations(string purpose,bool inspectLocal)
+    {
+        const double gib=1073741824.0;
+        var mem=new AiMemoryStatus();
+        mem.Length=(uint)Marshal.SizeOf(typeof(AiMemoryStatus));
+        if(!GlobalMemoryStatusEx(ref mem)) throw new InvalidOperationException("Physical memory could not be detected.");
+        double available=mem.AvailablePhysical/gib;
+        var gpus=AiGpus();
+        double largest=0;
+        Console.WriteLine("Available RAM: "+available.ToString("F1",CultureInfo.InvariantCulture)+" GiB");
+        foreach(var gpu in gpus)
+        {
+            double vram=gpu.DedicatedVideo.ToUInt64()/gib;
+            Console.WriteLine("  "+gpu.Name+": "+vram.ToString("F1",CultureInfo.InvariantCulture)+" GiB dedicated VRAM");
+            if((gpu.Vendor==0x1002 || gpu.Vendor==0x10de || gpu.Vendor==0x8086) && vram>=3) largest=Math.Max(largest,vram);
+        }
+        if(gpus.Count==0) Console.WriteLine("GPU memory unavailable; CPU-only estimates.");
+        double gpuBudget=largest*0.75;
+        double ramBudget=Math.Max(0,Math.Min(available/2,available-2));
+        Console.WriteLine("Conservative budgets: GPU "+gpuBudget.ToString("F1",CultureInfo.InvariantCulture)+
+            " GiB (total VRAM estimate, not free VRAM), CPU "+ramBudget.ToString("F1",CultureInfo.InvariantCulture)+" GiB.");
+        Console.WriteLine("No VRAM aggregation; actual backend, speed, KV cache and context require inference testing.");
+        var rows=AiCatalog();
+        if(inspectLocal)
+        {
+            string endpoint=AiConfiguredEndpoint();
+            if(!new Uri(endpoint).IsLoopback)
+                throw new InvalidOperationException("Remote server capacity must be assessed on that server, not this PC.");
+            try
+            {
+                foreach(var model in AiModels(endpoint))
+                {
+                    string name=GetString(model,"name");
+                    long size=AiBytes(model,"size");
+                    if(size==0 || String.IsNullOrEmpty(name)) continue;
+                    var row=rows.FirstOrDefault(x=>x.Name==name);
+                    if(row==null) {row=new AiModelEstimate{Name=name};rows.Add(row);}
+                    row.Installed=true;row.Bytes=size;
+                    // Inspect actual capabilities, not merely a catalog name.
+                    try
+                    {
+                        var metadata=AiJsonRequest(endpoint+"/api/show","POST",new Dictionary<string,object>{{"model",name}},3000);
+                        var caps=GetStringList(metadata,"capabilities");
+                        if(!caps.Contains("tools")) row.Coding=0; else if(row.Coding==0) row.Coding=20;
+                        if(!caps.Contains("vision")) row.Vision=0; else if(row.Vision==0) row.Vision=20;
+                        if(!caps.Contains("completion")) row.Coding=row.Chat=row.Vision=0;
+                        else if(row.Chat==0) row.Chat=20;
+                    }
+                    catch {row.Coding=row.Vision=0;row.Chat=0;}
+                }
+            }
+            catch(WebException) {Console.WriteLine("Local API unavailable; catalog estimates only.");}
+        }
+        foreach(var row in rows)
+        {
+            row.Score=purpose=="coding" ? row.Coding : purpose=="vision" ? row.Vision : row.Chat;
+            if(purpose=="fast" && row.Score>0) row.Score=Math.Max(1,100-(int)(row.Bytes/gib*8));
+            row.Fit="too large / unknown";row.Tier=0;row.Context=0;
+            foreach(int context in (purpose=="coding" ? new[]{16384,8192,4096} : purpose=="fast" ? new[]{4096} : new[]{8192,4096}))
+            {
+                double required=row.Bytes/gib+Math.Max(0.5,row.Bytes/gib*0.1)+context*131072.0/gib+(purpose=="vision"?0.5:0);
+                if(row.Tier==0)row.Required=required;
+                int tier=required<=gpuBudget && available>=2 ? 2 : required<=ramBudget ? 1 : 0;
+                if(tier>row.Tier)
+                {
+                    row.Required=required;row.Tier=tier;row.Context=context;row.Fit=tier==2?"GPU estimate":"CPU estimate (slower)";
+                }
+            }
+            if(row.Score==0) {row.Tier=0;row.Fit="capability not recommended / verified";}
+        }
+        return rows.OrderByDescending(x=>x.Tier).ThenByDescending(x=>x.Score).ThenByDescending(x=>x.Installed).ToList();
+    }
+
+    static string AiEstimateLabel(AiModelEstimate model)
+    {
+        return model.Name+" ["+(model.Installed?"downloaded locally":"library")+"] "+
+            (model.Bytes/1073741824.0).ToString("F1",CultureInfo.InvariantCulture)+" GiB download | "+model.Required.ToString("F1",CultureInfo.InvariantCulture)+" GiB est. | "+model.Fit+
+            (model.Context>0?" | "+model.Context+" ctx":"");
+    }
+
+    static void AiRecommendation()
+    {
+        foreach(var row in AiRecommendations("coding",false).Take(5)) Console.WriteLine(AiEstimateLabel(row));
+    }
+
+    static void AiRecommendationMenu()
+    {
+        int purpose=ReadGroupedChoice("ai-purpose","Recommended setup",new List<string>{"Coding / agents","General chat","Vision / images","Fast / lightweight","Back"},0,null);
+        if(purpose<0||purpose==4)return;
+        string task=new[]{"coding","chat","vision","fast"}[purpose];
+        bool configured=!String.IsNullOrEmpty(AiExecutable("opencode"));
+        var rows=AiRecommendations(task,configured);
+        var eligible=rows.Where(x=>x.Tier>0).ToList();
+        if(eligible.Count==0){Console.WriteLine("No conservative fit found. Browse the libraries or use remote inference.");Pause();return;}
+        var labels=eligible.Select(AiEstimateLabel).ToList();labels.Add("Back");
+        Pause();
+        int selected=ReadGroupedChoice(null,"Recommended models (estimates)",labels,0,null);
+        if(selected<0||selected>=eligible.Count)return;
+        if(!configured){Console.WriteLine("Run Guided setup to install and configure the selected local backend first.");Pause();return;}
+        var model=eligible[selected];
+        string endpoint=AiConfiguredEndpoint();
+        if(!new Uri(endpoint).IsLoopback)throw new InvalidOperationException("Remote endpoint cannot be sized from this machine.");
+        string exact=model.Installed?model.Name:AiPullModel(endpoint,model.Name);
+        if(exact==null)return;
+        if(AiTestModel(endpoint,exact,task,model.Context))AiConfigure(endpoint,exact);
+    }
+
+    static string AiServerReceipt() { return Path.Combine(AiRoot,"ollama-process.json"); }
+    static string AiServerPolicy() { return Path.Combine(AiRoot,"ollama-policy.json"); }
+
+    static Process AiManagedServer()
+    {
+        string path=AiServerReceipt();
+        AiNoReparse(path);
+        var record=ReadJson(path);
+        if(record==null) return null;
+        int pid=GetInt(record,"pid");
+        long started;
+        if(pid<=0 || !Int64.TryParse(GetString(record,"startTicks"),out started)) throw new InvalidOperationException("Invalid Ollama process receipt.");
+        Process process;
+        try {process=Process.GetProcessById(pid);} catch(ArgumentException) {return null;}
+        try
+        {
+            if(process.HasExited || process.StartTime.ToUniversalTime().Ticks!=started) {process.Dispose();return null;}
+            var owned=AiReadReceipt("ollama");
+            if(owned==null) throw new InvalidOperationException("Ollama process package ownership unavailable.");
+            string expected=AiContained(AiPackageRoot("ollama"),GetString(owned,"exe"));
+            if(!String.Equals(expected,GetString(record,"exe"),StringComparison.OrdinalIgnoreCase) ||
+                !String.Equals(expected,process.MainModule.FileName,StringComparison.OrdinalIgnoreCase))
+                throw new InvalidOperationException("Ollama process identity changed.");
+            return process;
+        }
+        catch {process.Dispose();throw;}
+    }
+
+    static bool AiLoopbackReachable(int timeout)
+    {
+        try {return !String.IsNullOrEmpty(GetString(AiJsonRequest(AiLocalEndpoint+"/api/version","GET",null,timeout),"version"));}
+        catch(Exception) {return false;}
+    }
+
+    [DllImport("iphlpapi.dll",SetLastError=true)]
+    static extern uint GetExtendedTcpTable(IntPtr table,ref uint size,bool order,int family,int tableClass,uint reserved);
+
+    static bool AiOwnsLoopbackListener(int pid)
+    {
+        uint bytes=0;
+        uint status=GetExtendedTcpTable(IntPtr.Zero,ref bytes,false,2,3,0);
+        if(status!=122||bytes<4||bytes>16*1024*1024)return false;
+        IntPtr table=Marshal.AllocHGlobal((int)bytes);
+        try
+        {
+            if(GetExtendedTcpTable(table,ref bytes,false,2,3,0)!=0)return false;
+            int count=Marshal.ReadInt32(table);
+            if(count<0||4L+24L*count>bytes)return false;
+            int matches=0;
+            for(int i=0;i<count;i++)
+            {
+                IntPtr row=IntPtr.Add(table,4+i*24);
+                int port=(ushort)IPAddress.NetworkToHostOrder((short)(Marshal.ReadInt32(row,8)&0xffff));
+                if(port!=11434)continue;
+                var address=new IPAddress((long)(uint)Marshal.ReadInt32(row,4));
+                if(!IPAddress.IsLoopback(address)||Marshal.ReadInt32(row,20)!=pid)return false;
+                matches++;
+            }
+            return matches>0;
+        }
+        finally{Marshal.FreeHGlobal(table);}
+    }
+
+    static bool AiOllamaPortOccupied()
+    {
+        return System.Net.NetworkInformation.IPGlobalProperties.GetIPGlobalProperties().GetActiveTcpListeners().Any(x=>x.Port==11434);
+    }
+
+    static string AiLocalStatus()
+    {
+        try
+        {
+            using(var process=AiManagedServer())
+            {
+                bool reachable=AiLoopbackReachable(500);
+                if(process!=null) return reachable&&AiOwnsLoopbackListener(process.Id)?"running (WGDot-owned)":"WGDot process running; API identity unavailable";
+                if(reachable) return "running (external / unmanaged)";
+                if(AiOllamaPortOccupied()) return "port occupied / unknown";
+                return AiPackageStatus("ollama")=="not detected"?"not installed":"stopped";
+            }
+        }
+        catch {return "state unknown";}
+    }
+
+    static FileStream AiMaintenanceLock()
+    {
+        AiNoReparse(AiRoot);Directory.CreateDirectory(AiRoot);
+        string file=Path.Combine(AiRoot,".maintenance.lock");AiNoReparse(file);
+        return new FileStream(file,FileMode.OpenOrCreate,FileAccess.ReadWrite,FileShare.None);
+    }
+
+    static void AiApplyServerPolicy(ProcessStartInfo psi)
+    {
+        psi.EnvironmentVariables["OLLAMA_HOST"]="127.0.0.1:11434";
+        psi.EnvironmentVariables["OLLAMA_NO_CLOUD"]="1";
+        AiNoReparse(AiServerPolicy());
+        var data=ReadJson(AiServerPolicy()) ?? new Dictionary<string,object>();
+        int ctx=GetInt(data,"context");
+        if(ctx>0) psi.EnvironmentVariables["OLLAMA_CONTEXT_LENGTH"]=ctx.ToString(CultureInfo.InvariantCulture);
+    }
+
+    static int AiService(string action)
+    {
+        if(action=="status") {Console.WriteLine(AiLocalStatus());return 0;}
+        if(action!="start" && action!="stop") throw new ArgumentException("Use start, stop or status.");
+        if(!String.IsNullOrEmpty(TestRootOverride)) throw new InvalidOperationException("Live service changes disabled under isolated test root.");
+        using(var gate=AiMaintenanceLock())
+        {
+            using(var existing=AiManagedServer())
+            {
+                if(action=="stop")
+                {
+                    if(existing==null) throw new InvalidOperationException("No verified WGDot-owned Ollama process; external servers are untouched.");
+                    if(!AiConfirm("Terminate the verified WGDot-owned Ollama server? This interrupts active inference")) return 0;
+                    using(var checkedProcess=AiManagedServer())
+                    {
+                        if(checkedProcess==null || checkedProcess.Id!=existing.Id) throw new InvalidOperationException("Process identity changed.");
+                        checkedProcess.Kill();
+                        if(!checkedProcess.WaitForExit(10000)) throw new InvalidOperationException("Server stop not verified.");
+                    }
+                    if(AiLoopbackReachable(1000)) throw new InvalidOperationException("WGDot process stopped, but another server is still reachable.");
+                    SafeDeleteFile(AiServerReceipt());Console.WriteLine("WGDot Ollama server stopped.");return 0;
+                }
+                if(existing!=null || AiOllamaPortOccupied()) throw new InvalidOperationException("Ollama or another process already owns port 11434; no second server started.");
+            }
+            var receipt=AiOwned("ollama");
+            if(receipt==null) throw new InvalidOperationException("Install managed Ollama or start your independent installation natively.");
+            string exe=AiContained(AiPackageRoot("ollama"),GetString(receipt,"exe"));
+            if(!AiConfirm("Start WGDot-owned Ollama in the background (loopback only, cloud disabled)")) return 0;
+            if(AiOllamaPortOccupied()) throw new InvalidOperationException("Port 11434 became occupied.");
+            var psi=new ProcessStartInfo(exe,"serve"){UseShellExecute=false,CreateNoWindow=true,WorkingDirectory=Path.GetDirectoryName(exe)};
+            AiApplyServerPolicy(psi);
+            Console.WriteLine("Starting local inference server...");
+            using(var process=Process.Start(psi))
+            {
+                if(process==null) throw new InvalidOperationException("Could not start Ollama.");
+                try
+                {
+                    WriteTextAtomic(AiServerReceipt(),Json.Serialize(new Dictionary<string,object>{
+                        {"pid",process.Id},{"startTicks",process.StartTime.ToUniversalTime().Ticks.ToString(CultureInfo.InvariantCulture)},{"exe",exe}}));
+                    for(int attempt=0;attempt<30;attempt++)
+                    {
+                        if(process.HasExited) throw new InvalidOperationException("Ollama exited during startup.");
+                        if(AiLoopbackReachable(500))
+                        {
+                            var listeners=System.Net.NetworkInformation.IPGlobalProperties.GetIPGlobalProperties().GetActiveTcpListeners().Where(x=>x.Port==11434).ToList();
+                            if(listeners.Count>0 && listeners.All(x=>IPAddress.IsLoopback(x.Address)) && AiOwnsLoopbackListener(process.Id))
+                            {Console.WriteLine("Ollama API is reachable on loopback.");return 0;}
+                            throw new InvalidOperationException("Unexpected listener scope.");
+                        }
+                        System.Threading.Thread.Sleep(300);
+                    }
+                    throw new InvalidOperationException("Ollama startup timed out.");
+                }
+                catch
+                {
+                    // This exact Process object was created by this approved action.
+                    try {if(!process.HasExited) {process.Kill();process.WaitForExit(10000);}} catch {}
+                    if(process.HasExited) SafeDeleteFile(AiServerReceipt());
+                    throw;
+                }
+            }
+        }
+    }
+
+    static void AiServiceMenu()
+    {
+        while(true)
+        {
+            string state=AiLocalStatus();
+            var actions=new List<string>();
+            bool owned=false;
+            using(var p=AiManagedServer()) owned=p!=null;
+            if(owned) actions.Add("Stop local Ollama");
+            else if(state=="stopped" && AiReadReceipt("ollama")!=null) actions.Add("Start local Ollama");
+            actions.Add("Status / diagnostics");actions.Add("Back");
+            int choice=ReadGroupedChoice(null,"Ollama service: "+state,actions,0,null);
+            if(choice<0 || choice==actions.Count-1) return;
+            if(actions[choice]=="Stop local Ollama") AiService("stop");
+            else if(actions[choice]=="Start local Ollama") AiService("start");
+            else AiDiagnostics();
+            Pause();
+        }
+    }
+
+    static void AiPerformanceMenu()
+    {
+        var choices=new List<string>{"Auto (native default)","4096 tokens","8192 tokens","16384 tokens","32768 tokens","65536 tokens","Back"};
+        int selected=ReadGroupedChoice(null,"Ollama context (next WGDot-owned server start)",choices,0,null);
+        if(selected<0 || selected==6) return;
+        int context=new[]{0,4096,8192,16384,32768,65536}[selected];
+        if(!AiConfirm("Save context policy? Existing and independent servers are not restarted")) return;
+        using(var gate=AiMaintenanceLock())
+        {
+            AiNoReparse(AiServerPolicy());
+            WriteTextAtomic(AiServerPolicy(),Json.Serialize(new Dictionary<string,object>{{"context",context}}));
+        }
+    }
+
+    static void AiDiagnostics()
+    {
+        foreach(string id in new[]{"opencode","ollama"})
+        {
+            Console.WriteLine(id+": "+AiPackageStatus(id));
+            string exe=AiExecutable(id);
+            if(!String.IsNullOrEmpty(exe)) Console.WriteLine("  "+exe+" ("+AiVersion(exe)+")");
+        }
+        Console.WriteLine("Ollama service: "+AiLocalStatus());
+        if(!String.IsNullOrEmpty(AiExecutable("opencode")))
+        {
+            try {Console.WriteLine("Global Ollama endpoint: "+AiConfiguredEndpoint());}
+            catch {Console.WriteLine("Global Ollama endpoint: custom / unmanaged");}
+        }
+        AiRecommendation();
+    }
+
+    static int AiServeLocal()
+    {
+        string exe=AiExecutable("ollama");
+        if(String.IsNullOrEmpty(exe)) throw new InvalidOperationException("Install Ollama first.");
+        if(AiOllamaPortOccupied()) throw new InvalidOperationException("Port 11434 is already occupied.");
+        if(!AiConfirm("Run Ollama in this terminal on loopback only? Close the native server to stop it")) return 0;
+        var psi=new ProcessStartInfo(exe,"serve"){UseShellExecute=false,CreateNoWindow=false,WorkingDirectory=Path.GetDirectoryName(exe)};
+        AiApplyServerPolicy(psi);
+        using(var process=Process.Start(psi))
+        {
+            if(process==null) throw new InvalidOperationException("Could not start Ollama.");
+            process.WaitForExit();return process.ExitCode;
+        }
+    }
+
+    const string AiTerminalTitle = "WGDot OpenCode";
+    [DllImport("user32.dll")]
+    static extern bool IsIconic(IntPtr hWnd);
+    [DllImport("user32.dll")]
+    static extern bool ShowWindowAsync(IntPtr hWnd, int command);
+
+    static IntPtr AiTerminalWindow()
+    {
+        IntPtr found = IntPtr.Zero;
+        EnumWindows(delegate(IntPtr window, IntPtr ignored)
+        {
+            int length = GetWindowTextLength(window);
+            if (length != AiTerminalTitle.Length) return true;
+            var title = new StringBuilder(length + 1);
+            GetWindowText(window, title, title.Capacity);
+            if (title.ToString() != AiTerminalTitle) return true;
+            uint pid;
+            GetWindowThreadProcessId(window, out pid);
+            if (pid == 0) return true;
+            try
+            {
+                using (var process = Process.GetProcessById((int)pid))
+                {
+                    if (!String.Equals(process.ProcessName, "WindowsTerminal", StringComparison.OrdinalIgnoreCase)) return true;
+                }
+            }
+            catch { return true; }
+            found = window;
+            return false;
+        }, IntPtr.Zero);
+        return found;
+    }
+
+    static int AiWindowToggle(bool minimizeForeground)
+    {
+        AiRequireUser();
+        if (!String.IsNullOrEmpty(TestRootOverride)) throw new InvalidOperationException("Desktop dispatch is disabled in an isolated test root.");
+        using (var gate = new System.Threading.Mutex(false, @"Local\WGDot.AiWindowToggle"))
+        {
+            bool acquired = false;
+            try
+            {
+                try { acquired = gate.WaitOne(0); } catch (System.Threading.AbandonedMutexException) { acquired = true; }
+                if (!acquired) return 0;
+                IntPtr window = AiTerminalWindow();
+                if (window != IntPtr.Zero)
+                {
+                    // Never kill the terminal or its native OpenCode service.
+                    if (minimizeForeground && GetForegroundWindow() == window && !IsIconic(window))
+                        ShowWindowAsync(window, 6); // SW_MINIMIZE
+                    else
+                    {
+                        if (IsDwmCloaked(window)) return 0; // GlazeWM owns workspace visibility.
+                        ShowWindowAsync(window, 9); // SW_RESTORE
+                        SetForegroundWindow(window);
+                    }
+                    return 0;
+                }
+                // An optional, absent client must not trigger install/setup or network access.
+                if (String.IsNullOrEmpty(AiExecutable("opencode"))) return 0;
+                string installed = Path.Combine(BinRoot,"wgdot.exe");
+                string wt = Path.Combine(GetWindowsAppsRoot(),"wt.exe");
+                if (!File.Exists(installed) || !File.Exists(wt))
+                    throw new InvalidOperationException("Installed WGDot and Windows Terminal are required.");
+                var psi = new ProcessStartInfo(wt, AiArguments(new[] {"-w","new","new-tab","--title",AiTerminalTitle,
+                    "--suppressApplicationTitle","-d",Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+                    installed,"ai-session"})) {UseShellExecute=true};
+                using (var launch = Process.Start(psi)) { }
+                // Bound duplicate opens while the terminal is created.
+                for (int attempt = 0; attempt < 40 && AiTerminalWindow() == IntPtr.Zero; attempt++)
+                    System.Threading.Thread.Sleep(75);
+                return 0;
+            }
+            finally { if (acquired) gate.ReleaseMutex(); }
+        }
+    }
+
+    static int AiLaunch(string[] args)
+    {
+        return AiLaunch(args, AiOpenCode, AiRun, AiMenu);
+    }
+
+    // Keep native launch and return-to-menu ordering testable without AI software.
+    static int AiLaunch(string[] args, Func<string> resolveClient, Func<string, string[], int> runClient, Func<int> returnToMenu)
+    {
+        bool menu = args.Contains("--return-menu");
+        bool resume = args.Contains("--continue");
+        if (args.Any(x => x != "--return-menu" && x != "--continue" && x != "--new") ||
+            (resume && args.Contains("--new"))) throw new ArgumentException("Usage: wgdot ai launch [--continue|--new] [--return-menu]");
+        string exe = resolveClient();
+        int code = runClient(exe, resume ? new[]{"--continue"} : new string[0]);
+        if (menu) { if (code != 0) Console.WriteLine("OpenCode exited with code " + code); return returnToMenu(); }
+        return code;
+    }
+
+    static void AiInstallMenu()
+    {
+        while (true)
+        {
+            int choice = ReadGroupedChoice("ai-installations","Manage installations", new List<string> {
+                "OpenCode (" + AiPackageStatus("opencode") + ")",
+                "Ollama (" + AiPackageStatus("ollama") + ")", "Register OpenCode Start menu shortcut", "Back" }, 0,null);
+            if (choice < 0 || choice == 3) return;
+            try
+            {
+                if (choice == 2) AiShortcut();
+                else
+                {
+                    string id = choice == 0 ? "opencode" : "ollama";
+                    var actions = new List<string>();
+                    if (Directory.Exists(AiPackageRoot(id))) actions.AddRange(new[]{"Update","Uninstall"});
+                    else if (String.IsNullOrEmpty(AiIndependent(id)) && !AiIndependentShim(id)) actions.Add("Install");
+                    else Console.WriteLine("Independent installation detected. Maintain it using its original installation method.");
+                    actions.Add("Back");
+                    int selected = ReadSingleChoice(id, actions, 0);
+                    if (selected >= 0 && selected < actions.Count - 1) AiPackageChange(id, actions[selected].ToLowerInvariant());
+                }
+            } catch(Exception ex) { Console.WriteLine(ex.Message); }
+            Pause();
+        }
+    }
+
+    static void AiSetup()
+    {
+        int choice=ReadGroupedChoice(null,"Guided setup",new List<string>{"OpenCode only","Local Ollama","Remote Ollama","Cloud provider (native sign-in)","Back"},4,null);
+        if(choice<0||choice==4)return;
+        Console.WriteLine("OpenCode: native conversational client and local tool access.");
+        Console.WriteLine("Local inference: no inference account; consumes RAM, VRAM, disk and electricity.");
+        Console.WriteLine("Remote/cloud inference: prompts and relevant project data can leave this machine. Accounts, charges and quotas may apply.");
+        Console.WriteLine("Only install approved software and use approved providers; WGDot does not collect provider credentials.");
+        if(!AiConfirm("Continue setup"))return;
+        if(String.IsNullOrEmpty(AiExecutable("opencode")))AiPackageChange("opencode","install");
+        if(String.IsNullOrEmpty(AiExecutable("opencode"))){Console.WriteLine("OpenCode installation not completed.");return;}
+        string exe=AiOpenCode();
+        if(choice==1)
+        {
+            if(String.IsNullOrEmpty(AiExecutable("ollama")))AiPackageChange("ollama","install");
+            if(String.IsNullOrEmpty(AiExecutable("ollama"))){Console.WriteLine("Ollama installation not completed.");return;}
+            if(!AiConfigure(AiLocalEndpoint,null))return;
+            if(AiReadReceipt("ollama")!=null&&AiLocalStatus()=="stopped")AiService("start");
+            if(AiLoopbackReachable(1000))AiModelMenu();
+            else Console.WriteLine("Start local Ollama explicitly before downloading models.");
+        }
+        else if(choice==2)
+        {
+            if(AiConfigure(AiEndpoint(AiInput("Trusted remote HTTP(S) origin")),null))AiModelMenu();
+        }
+        else if(choice==3&&AiConfirm("Open native cloud-provider sign-in"))AiRequireSuccess(AiRun(exe,"auth","login"));
+        else Console.WriteLine("Use Resume or New session; no provider or model was selected.");
+    }
+
+    static void AiPreferencesMenu()
+    {
+        while(true)
+        {
+            int choice=ReadGroupedChoice("ai-preferences","OpenCode preferences",new List<string>{
+                "Native theme, keybindings and client preferences","List connected accounts","Connect a provider",
+                "List available provider models","Open global configuration directory","Native server status","Stop native server for maintenance","Preferences documentation","Back"},0,null);
+            if(choice<0 || choice==8)return;
+            string exe=AiOpenCode();
+            if(choice==0) {Console.WriteLine("Use /themes and native commands; your custom settings remain intact.");AiRequireSuccess(AiLaunch(new[]{"--new"}));}
+            else if(choice==1) AiRequireSuccess(AiRun(exe,"auth","list"));
+            else if(choice==2 && AiConfirm("Connect an approved provider through native authentication (provider billing/data policies apply)")) AiRequireSuccess(AiRun(exe,"auth","login"));
+            else if(choice==3) AiRequireSuccess(AiRun(exe,"models"));
+            else if(choice==4) {string dir=AiConfigDirectory(exe);if(Directory.Exists(dir)) Process.Start("explorer.exe",AiQuote(dir));else Console.WriteLine("Configuration directory does not exist yet.");}
+            else if(choice==5) AiRequireSuccess(AiRun(exe,"service","status"));
+            else if(choice==6 && AiConfirm("Stop the native OpenCode server? This disconnects active clients")) AiRequireSuccess(AiRun(exe,"service","stop"));
+            else if(choice==7) OpenUrl("https://opencode.ai/docs/cli/");
+            Pause();
+        }
+    }
+
+    static string AiMcpName(string name)
+    {
+        if(!Regex.IsMatch(name??"", @"^[A-Za-z0-9][A-Za-z0-9_.-]*$"))throw new ArgumentException("Invalid MCP server name.");
+        return name;
+    }
+
+    static void AiMcpMenu()
+    {
+        while(true)
+        {
+            int choice=ReadGroupedChoice("ai-mcp","MCP connections",new List<string>{"List connections and runtime status","Add remote server (global)",
+                "Add local server (global)","Manage existing global servers","Authenticate (native OAuth)","Log out a server","MCP registry","OpenCode MCP documentation","Back"},0,null);
+            if(choice<0 || choice==8)return;
+            string exe=AiOpenCode();
+            if(choice==0) AiRequireSuccess(AiRun(exe,"mcp","list"));
+            else if(choice==1 || choice==2)
+            {
+                string name=AiMcpName(AiInput("New global server name"));
+                var config=AiReadConfig(AiConfigPath());
+                var servers=AiMember(AiMember(config,"mcp"),"servers");
+                if(servers.ContainsKey(name)) throw new InvalidOperationException("A global MCP server already exists.");
+                if(choice==1)
+                {
+                    string value=AiInput("Trusted HTTP(S) endpoint (no credentials)");
+                    Uri uri;
+                    if(!Uri.TryCreate(value,UriKind.Absolute,out uri)||(uri.Scheme!="http"&&uri.Scheme!="https")||
+                        !String.IsNullOrEmpty(uri.UserInfo)||!String.IsNullOrEmpty(uri.Query)||!String.IsNullOrEmpty(uri.Fragment)||value.Any(Char.IsWhiteSpace))
+                        throw new ArgumentException("Use a valid endpoint without credentials, query or fragment.");
+                    if(AiConfirm("Register this remote MCP server? It may receive project data")) AiRequireSuccess(AiRun(exe,"mcp","add",name,"--global","--url",value));
+                }
+                else
+                {
+                    string command=AiInput("Absolute trusted executable path (no shell command)");
+                    if(!Path.IsPathRooted(command)||!File.Exists(command)||!command.EndsWith(".exe",StringComparison.OrdinalIgnoreCase))
+                        throw new ArgumentException("Specify an existing executable.");
+                    var args=new List<string>{"mcp","add",name,"--global","--",command};
+                    while(true)
+                    {
+                        string arg=AiInput("One literal argument (blank finishes; no secrets)");
+                        if(arg.Length==0)break;
+                        args.Add(arg);
+                    }
+                    if(AiConfirm("Register trusted local MCP executable? It runs code under your account")) AiRequireSuccess(AiRun(exe,args.ToArray()));
+                }
+            }
+            else if(choice==3) AiMcpManage();
+            else if(choice==4) AiRequireSuccess(AiRun(exe,"mcp","auth"));
+            else if(choice==5)
+            {
+                string name=AiMcpName(AiInput("MCP server name"));
+                if(AiConfirm("Remove stored OAuth credentials for "+name)) AiRequireSuccess(AiRun(exe,"mcp","logout",name));
+            }
+            else if(choice==6) OpenUrl("https://registry.modelcontextprotocol.io/");
+            else if(choice==7) OpenUrl("https://opencode.ai/docs/mcp-servers/");
+            Pause();
+        }
+    }
+
+    static void AiMcpManage()
+    {
+        string path=AiConfigPath(), hash=Sha256OrNull(path);
+        var data=AiReadConfig(path);
+        var mcp=AiMember(data,"mcp");
+        if(mcp.Keys.Any(x=>x!="servers"&&x!="timeout")) throw new InvalidOperationException("Legacy or custom MCP configuration; use native OpenCode.");
+        var servers=AiMember(mcp,"servers");
+        var names=servers.Where(x=>{
+            var server=x.Value as Dictionary<string,object>;
+            return server!=null && (GetString(server,"type")=="local"||GetString(server,"type")=="remote") &&
+                (!server.ContainsKey("disabled")||server["disabled"] is bool);
+        }).Select(x=>x.Key).OrderBy(x=>x).ToList();
+        var labels=names.Select(x=>x+" ["+(GetBool(AiMember(servers,x),"disabled")?"Disabled":"Enabled")+"]").ToList();
+        labels.Add("Back");
+        int choice=ReadGroupedChoice(null,"Global MCP connections",labels,0,null);
+        if(choice<0||choice>=names.Count)return;
+        string name=names[choice];var selected=AiMember(servers,name);
+        bool disabled=GetBool(selected,"disabled");
+        int action=ReadGroupedChoice(null,name,new List<string>{disabled?"Enable":"Disable","Remove configuration (retain credentials)","Back"},2,null);
+        if(action<0||action==2)return;
+        if(!AiConfirm((action==0?(disabled?"Enable ":"Disable "):"Remove global configuration for ")+name+"?"))return;
+        if(action==0)selected["disabled"]=!disabled;else servers.Remove(name);
+        AiWriteConfig(path,data,hash);
+    }
+
+    static void AiPluginMenu()
+    {
+        while(true)
+        {
+            int choice=ReadGroupedChoice("ai-plugins","Native OpenCode plugins",new List<string>{"List installed plugins","Install trusted package plugin",
+                "Check for plugin updates","Update package plugins","Remove package plugin","Plugin documentation","Local plugin development","Back"},0,null);
+            if(choice<0||choice==7)return;
+            string exe=AiOpenCode();
+            if(choice==0)AiRequireSuccess(AiRun(exe,"plugin","list"));
+            else if(choice==1||choice==4)
+            {
+                string target=AiInput("Exact package target (prefer pinned version)");
+                if(String.IsNullOrWhiteSpace(target)||target.StartsWith("-")||target.Any(Char.IsWhiteSpace))throw new ArgumentException("Invalid package target.");
+                if(AiConfirm(choice==1?"Install trusted code under your account?":"Remove this configured plugin?"))
+                    AiRequireSuccess(AiRun(exe,"plugin",choice==1?"add":"remove",target));
+            }
+            else if(choice==2)AiRequireSuccess(AiRun(exe,"plugin","check"));
+            else if(choice==3&&AiConfirm("Update configured package plugins?"))AiRequireSuccess(AiRun(exe,"plugin","update"));
+            else if(choice==5)OpenUrl("https://opencode.ai/docs/plugins/");
+            else if(choice==6)OpenUrl("https://opencode.ai/docs/build/plugins/");
+            Pause();
+        }
+    }
+
+    static string AiRemoteState(string exe)
+    {
+        var result=RunWithTimeout(exe,"service get remote",null,10000);
+        if(result.ExitCode!=0 || result.TimedOut)return "Unknown";
+        string raw=(result.StdOut??"").Trim();
+        return raw=="true"?"Enabled":raw=="false"?"Disabled":"Unknown";
+    }
+
+    static void AiRemoteMenu()
+    {
+        string exe=AiOpenCode();
+        while(true)
+        {
+            string state=AiRemoteState(exe);
+            var choices=new List<string>{"Pair locally (QR)","Pair phone / browser remotely (QR)"};
+            if(state=="Enabled")choices.Add("Disable internet access");
+            choices.Add("Native server status");choices.Add("Pairing documentation");choices.Add("Back");
+            int selected=ReadGroupedChoice("ai-remote","Remote access & sharing | Internet: "+state,choices,0,null);
+            if(selected<0||selected==choices.Count-1)return;
+            string action=choices[selected];
+            if(action=="Pair locally (QR)")AiRequireSuccess(AiRun(exe,"pair"));
+            else if(action=="Pair phone / browser remotely (QR)" && AiConfirm("Expose the native OpenCode server through OpenTunnel? Confirm organizational approval"))AiRequireSuccess(AiRun(exe,"pair","--remote"));
+            else if(action=="Disable internet access"&&AiConfirm("Disable internet access? Active remote clients may disconnect"))
+            {AiRequireSuccess(AiRun(exe,"service","set","remote","false"));if(AiRemoteState(exe)!="Disabled")throw new InvalidOperationException("Remote disable not verified.");}
+            else if(action=="Native server status")AiRequireSuccess(AiRun(exe,"service","status"));
+            else if(action=="Pairing documentation")OpenUrl("https://opencode.ai/docs/cli/web/");
+            Pause();
+        }
+    }
+
+    static int AiMenu()
+    {
+        AiRequireUser();
+        while(true)
+        {
+            string client=AiPackageStatus("opencode"), service=AiLocalStatus();
+            int choice=ReadGroupedChoice("ai-main","AI Management | OpenCode: "+client+" | Ollama: "+service,new List<string>{
+                "Resume session","New session","Preferences","Guided setup","AI provider","Recommended setup","Manage models","Model performance settings",
+                "Ollama service ("+service+")","Remote access & sharing","Manage installations","MCP connections","Plugins & extensions",
+                "Status & diagnostics","Help & guidance","Back"},client=="not detected"?3:0,
+                new Dictionary<int,string>{{0,"OpenCode"},{3,"Setup and local AI"},{10,"Components and integrations"},{13,"Support"}});
+            if(choice<0||choice==15)return 0;
+            try
+            {
+                switch(choice)
+                {
+                    case 0: AiRequireSuccess(AiLaunch(new[]{"--continue"}));continue;
+                    case 1: AiRequireSuccess(AiLaunch(new[]{"--new"}));continue;
+                    case 2: AiPreferencesMenu();continue;
+                    case 3: AiSetup();break;
+                    case 4:
+                        int provider=ReadGroupedChoice("ai-provider","AI provider",new List<string>{"Local Ollama","Remote Ollama","OpenCode / cloud providers","Back"},0,null);
+                        if(provider==0)AiConfigure(AiLocalEndpoint,null);
+                        if(provider==1)AiConfigure(AiEndpoint(AiInput("Trusted remote HTTP(S) origin")),null);
+                        if(provider==2&&AiConfirm("Open native provider authentication? Use only approved providers"))AiRequireSuccess(AiRun(AiOpenCode(),"auth","login"));
+                        break;
+                    case 5: AiRecommendationMenu();continue;
+                    case 6: AiModelMenu();continue;
+                    case 7: AiPerformanceMenu();continue;
+                    case 8: AiServiceMenu();continue;
+                    case 9: AiRemoteMenu();continue;
+                    case 10: AiInstallMenu();continue;
+                    case 11: AiMcpMenu();continue;
+                    case 12: AiPluginMenu();continue;
+                    case 13: AiDiagnostics();break;
+                    case 14: OpenUrl("https://opencode.ai/docs/cli/");break;
+                }
+            }
+            catch(Exception ex){Console.WriteLine("AI action failed: "+ex.Message);}
+            Pause();
+        }
+    }
+
+    static void AiLaunchSelfTest()
+    {
+        // No real executable, provider, model or interactive desktop is required.
+        foreach (var args in new[] {
+            new string[0], new[]{"--new"}, new[]{"--continue"},
+            new[]{"--new", "--return-menu"}, new[]{"--continue", "--return-menu"}
+        })
+        {
+            foreach (int clientCode in new[]{0, 7})
+            {
+                var calls = new List<string>();
+                int result = AiLaunch(args,
+                    delegate { calls.Add("resolve"); return "fixture-opencode.exe"; },
+                    delegate(string exe, string[] nativeArgs) {
+                        if (exe != "fixture-opencode.exe" ||
+                            !nativeArgs.SequenceEqual(args.Contains("--continue") ? new[]{"--continue"} : new string[0]))
+                            throw new Exception("AI launch argument mismatch.");
+                        calls.Add("run");
+                        return clientCode;
+                    },
+                    delegate { calls.Add("menu"); return 42; });
+                bool menu = args.Contains("--return-menu");
+                if (result != (menu ? 42 : clientCode) ||
+                    !calls.SequenceEqual(menu ? new[]{"resolve","run","menu"} : new[]{"resolve","run"}))
+                    throw new Exception("AI launch/return-menu ordering failed.");
+            }
+        }
+        foreach (var args in new[] {new[]{"--unknown"}, new[]{"--new","--continue"}})
+        {
+            bool rejected = false;
+            try {
+                AiLaunch(args,
+                    delegate { throw new Exception("Invalid launch resolved client."); },
+                    delegate(string exe, string[] nativeArgs) { throw new Exception("Invalid launch executed client."); },
+                    delegate { throw new Exception("Invalid launch opened menu."); });
+            } catch (ArgumentException) { rejected = true; }
+            if (!rejected) throw new Exception("Invalid AI launch accepted.");
+        }
+        Console.WriteLine("PASS: AI launch arguments, exit status and return-to-menu ordering (fixture).");
+    }
+
+    static void AiSelfTest(string temp)
+    {
+        AiLaunchSelfTest();
+        if (AiEndpoint("http://127.0.0.1:11434/v1") != AiLocalEndpoint)
+            throw new Exception("AI endpoint normalization failed.");
+        foreach (string invalid in new[] {"file:///tmp", "https://user:password@example.com", "https://example.com?key=secret", "https://example.com/other"})
+        {
+            bool rejected = false;
+            try { AiEndpoint(invalid); } catch (ArgumentException) { rejected = true; }
+            if (!rejected) throw new Exception("Unsafe AI endpoint accepted.");
+        }
+        if (AiModelName("hf.co/owner/repo:Q4_K_M") != "hf.co/owner/repo:Q4_K_M")
+            throw new Exception("GGUF model name validation failed.");
+        foreach (string invalid in new[] {"--help", "owner/../repo", "x y", "a//b"})
+        {
+            bool rejected = false;
+            try { AiModelName(invalid); } catch (ArgumentException) { rejected = true; }
+            if (!rejected) throw new Exception("Unsafe model name accepted.");
+        }
+        bool escaped = false;
+        try { AiContained(temp, @"..\outside.exe"); } catch (InvalidOperationException) { escaped = true; }
+        if (!escaped) throw new Exception("AI archive traversal was accepted.");
+        if (AiQuote("") != "\"\"" || AiQuote("a b") != "\"a b\"" || AiQuote(@"C:\test\") != "\"C:\\test\\\\\"")
+            throw new Exception("AI native argument quoting failed.");
+        foreach(string invalid in new[]{"{\"x\":1,\"x\":2}","{\"outer\":{\"x\":1,\"\\u0078\":2}}","{\"x\":1/* comment */}","[]"})
+        {
+            bool rejected=false;
+            try{AiParseConfig(invalid);}catch(Exception){rejected=true;}
+            if(!rejected)throw new Exception("Unsafe AI config accepted.");
+        }
+        string configDir=Path.Combine(temp,"ai-config-fixture");
+        Directory.CreateDirectory(configDir);
+        string configPath=Path.Combine(configDir,"opencode.json");
+        string original="{\"providers\":{\"cloud\":{\"settings\":{\"example\":\"keep\"}},\"ollama\":{\"settings\":{\"baseURL\":\"http://127.0.0.1:11434/v1\"}}},\"plugins\":[\"example\"],\"model\":\"cloud/example\"}";
+        File.WriteAllText(configPath,original,new UTF8Encoding(false));
+        string before=Sha256OrNull(configPath);
+        var config=AiReadConfig(configPath);
+        if(AiEndpointFromConfig(config,true)!=AiLocalEndpoint)throw new Exception("AI provider read failed.");
+        config["model"]="ollama/qwen3:4b";
+        AiWriteConfig(configPath,config,before);
+        var result=AiReadConfig(configPath);
+        if(GetString(result,"model")!="ollama/qwen3:4b" ||
+            GetString(AiMember(AiMember(AiMember(result,"providers"),"cloud"),"settings"),"example")!="keep" ||
+            !GetStringList(result,"plugins").Contains("example") ||
+            Directory.GetFiles(configDir,"opencode.json.wgdot-backup-*").Length!=1)
+            throw new Exception("AI config preservation failed.");
+        bool refused=false;
+        try{AiWriteConfig(configPath,config,before);}catch(InvalidOperationException){refused=true;}
+        if(!refused)throw new Exception("Concurrent config change was not rejected.");
+        var authenticated=AiParseConfig("{\"providers\":{\"ollama\":{\"settings\":{\"baseURL\":\"http://127.0.0.1:11434/v1\",\"apiKey\":\"example\"}}}}");
+        refused=false;
+        try{AiEndpointFromConfig(authenticated,true);}catch(InvalidOperationException){refused=true;}
+        if(!refused)throw new Exception("Authenticated endpoint was not protected.");
+        string archive=Path.Combine(temp,"ai-archive-fixture.zip");
+        using(var zip=ZipFile.Open(archive,ZipArchiveMode.Create))
+        {
+            var entry=zip.CreateEntry("opencode.exe");
+            using(var writer=new StreamWriter(entry.Open()))writer.Write("fixture");
+        }
+        string payload=Path.Combine(temp,"ai-package-fixture");Directory.CreateDirectory(payload);
+        AiExtract(archive,payload);
+        var inventory=new Dictionary<string,object>(StringComparer.OrdinalIgnoreCase);
+        AiTree(payload,payload,inventory,false);
+        if(inventory.Count!=1||GetString(inventory,"opencode.exe")!=Sha256OrNull(Path.Combine(payload,"opencode.exe")))
+            throw new Exception("AI package inventory fixture failed.");
+        refused=false;
+        try{AiExtract(archive,payload);}catch(IOException){refused=true;}
+        if(!refused)throw new Exception("AI extraction overwrote an existing file.");
+    }
+
+    static int AiFromArgs(string[] args)
+    {
+        AiRequireUser();
+        if (args.Length == 0) return AiMenu();
+        string action = args[0];
+        string[] rest = args.Skip(1).ToArray();
+        if (action == "status" && rest.Length == 0) { AiDiagnostics(); return 0; }
+        if (action == "setup" && rest.Length == 0) { AiSetup(); return 0; }
+        if (action == "launch") return AiLaunch(rest);
+        if (action == "install" || action == "update" || action == "uninstall")
+        {
+            if(rest.Length != 1) throw new ArgumentException("Specify opencode or ollama.");
+            return AiPackageChange(rest[0],action);
+        }
+        if(action == "configure")
+        {
+            if(rest.Length==1 && rest[0]=="local") AiConfigure(AiLocalEndpoint,null);
+            else if(rest.Length==2 && rest[0]=="remote") AiConfigure(AiEndpoint(rest[1]),null);
+            else throw new ArgumentException("Usage: wgdot ai configure local|remote URL");
+            return 0;
+        }
+        if(action == "models") return AiModelAction(rest);
+        if(action == "recommend" && rest.Length==0) { AiRecommendationMenu(); return 0; }
+        if(action == "service" && rest.Length==1) return AiService(rest[0]);
+        if(action == "service" && rest.Length==0) { AiServiceMenu(); return 0; }
+        if(action == "preferences" && rest.Length==0) { AiPreferencesMenu(); return 0; }
+        if(action == "remote" && rest.Length==0) { AiRemoteMenu(); return 0; }
+        if(action == "inference" && rest.Length==0) { AiPerformanceMenu(); return 0; }
+        if(action == "mcp" && rest.Length==0) { AiMcpMenu(); return 0; }
+        if(action == "plugin" && rest.Length==0) { AiPluginMenu(); return 0; }
+        if(action == "serve" && rest.Length==0) return AiServeLocal();
+        if(action == "shortcut" && rest.Length==0) { AiShortcut(); return 0; }
+        // Pass-through to native CLI, never collect, log or store authentication secrets.
+        if(action == "mcp" || action == "plugin" || action == "auth")
+            return AiRun(AiOpenCode(),new[]{action}.Concat(rest).ToArray());
+        if(action == "help" && rest.Length==0)
+        {
+            Console.WriteLine("wgdot ai [status|setup|launch|install|update|uninstall|configure|models|recommend|service|serve|inference|preferences|remote|shortcut|mcp|plugin|auth]");
+            return 0;
+        }
+        throw new ArgumentException("Unknown AI command. Run wgdot ai help.");
     }
 
     static void ShowDevelopmentMenu()
@@ -1825,10 +3668,7 @@ internal static class WgdotNative
 
         while (true)
         {
-            int choice = ReadSingleChoice(
-                "Development / testing - maintainer tools",
-                items,
-                0);
+            int choice = ReadGroupedChoice("development", "Development / testing - maintainer tools", items, 0, null);
             if (choice < 0 || choice == 3) return;
 
             if (choice == 0)
@@ -1867,16 +3707,17 @@ internal static class WgdotNative
 
         var state = ReadJson(BootstrapStatePath);
         if (state == null) return false;
+        if (GetBool(state,"localCheckoutOnly")) return false; // explicit private checkout testing; no GitHub refresh.
 
-        string sourceRef = GetString(state, "sourceRef");
-        if (String.IsNullOrWhiteSpace(sourceRef)) sourceRef = "main";
+        string sourceRef = RuntimeTrackingRef(state);
         ValidateBranchName(sourceRef);
 
         string installedRevision = GetString(state, "sourceRevision");
         string remoteRevision;
         try
         {
-            remoteRevision = ResolveBranchHeadViaApi(sourceRef);
+            remoteRevision = CurrentProvider().Private && sourceRef == "main"
+                ? GetString(GetStableRelease(),"revision") : ResolveBranchHeadViaApi(sourceRef);
         }
         catch (Exception ex)
         {
@@ -1898,18 +3739,18 @@ internal static class WgdotNative
         Console.WriteLine("Remote:    " + remoteRevision);
         Console.WriteLine();
 
-        string sourcePath = Path.Combine(CacheRoot, "runtime-" + remoteRevision + ".cs");
+        string sourcePath = Path.Combine(CacheRoot, CurrentProvider().CachePrefix + "runtime-" + remoteRevision + ".cs");
         string nextExe = Path.Combine(
             CacheRoot,
             "wgdot-next-" + remoteRevision + "-" + Guid.NewGuid().ToString("N") + ".exe");
         SafeDeleteFile(sourcePath);
 
-        string rawUrl = "https://raw.githubusercontent.com/" + RepoFullName + "/" + remoteRevision + "/wgdot/wgdot-native.cs";
-        Console.WriteLine("Downloading updated WGDot runtime source...");
-        using (var client = new WebClient())
+        Console.WriteLine("Downloading updated WGDot runtime source from "+SourceLabel()+"...");
+        DownloadRuntimeSource(remoteRevision,sourcePath);
+        if(File.Exists(UpdateSourcePath)&&!SupportsUpdateProviders(sourcePath))
         {
-            client.Headers[HttpRequestHeader.UserAgent] = "wgdot";
-            client.DownloadFile(rawUrl, sourcePath);
+            Console.WriteLine("Remote runtime predates source selection; retaining the installed source-aware runtime.");
+            return false;
         }
 
         Console.WriteLine("Compiling updated WGDot runtime...");
@@ -2022,8 +3863,7 @@ internal static class WgdotNative
         if (!String.IsNullOrWhiteSpace(pendingRevision))
             return;
 
-        string sourceRef = state == null ? "" : GetString(state, "sourceRef");
-        if (String.IsNullOrWhiteSpace(sourceRef)) sourceRef = "main";
+        string sourceRef = state == null ? "main" : RuntimeTrackingRef(state);
         ValidateBranchName(sourceRef);
 
         string installedExe = Path.Combine(BinRoot, "wgdot.exe");
@@ -2060,6 +3900,7 @@ internal static class WgdotNative
         var state = ReadJson(BootstrapStatePath) ?? new Dictionary<string, object>();
         state["sourceRef"] = sourceRef;
         state["sourceRevision"] = revision.ToLowerInvariant();
+        state["sourceProvider"] = ProviderKey();
         state["refreshedAt"] = DateTime.UtcNow.ToString("o");
         state.Remove("runtimeSyncPendingRevision");
         state.Remove("runtimeSyncScheduledAt");
@@ -2332,7 +4173,7 @@ class WgdotHidden
 
         while (true)
         {
-            int operation = ReadSingleChoice("Advanced / Git testing", operations, 0);
+            int operation = ReadGroupedChoice("git-testing", "Advanced / Git testing", operations, 0, null);
             if (operation < 0 || operation == 3) return;
 
             try
@@ -2550,6 +4391,362 @@ class WgdotHidden
         return result;
     }
 
+    // Update-provider configuration is local user state, never a managed dotfile.
+    const int UpdateSourceProtocol = 1;
+    static readonly string UpdateSourcePath = Path.Combine(StateRoot, "update-source.json");
+    sealed class UpdateProvider
+    {
+        public string Name, Origin, Username, Token;
+        public bool Private { get { return Name == "gitea"; } }
+        public string Remote { get { return Private ? Origin + "/" + RepoFullName + ".git" : RepoUrl; } }
+        public string CachePrefix { get { return Private ? "gitea-" + Sha256Bytes(Encoding.UTF8.GetBytes(Origin)).Substring(0,16) + "-" : ""; } }
+    }
+    static UpdateProvider SourceTestOverride;
+
+    static string ValidateGiteaOrigin(string input)
+    {
+        Uri uri;
+        if (!Uri.TryCreate(input,UriKind.Absolute,out uri) || uri.Scheme!=Uri.UriSchemeHttps ||
+            !String.IsNullOrEmpty(uri.UserInfo) || uri.AbsolutePath!="/" ||
+            !String.IsNullOrEmpty(uri.Query) || !String.IsNullOrEmpty(uri.Fragment) ||
+            uri.HostNameType==UriHostNameType.Unknown ||
+            uri.Host.Equals("github.com",StringComparison.OrdinalIgnoreCase) ||
+            uri.Host.Equals("api.github.com",StringComparison.OrdinalIgnoreCase))
+            throw new ArgumentException("Specify a trusted HTTPS Gitea origin, without a path, credentials, query or fragment.");
+        return uri.GetLeftPart(UriPartial.Authority);
+    }
+
+    static byte[] SourceEntropy(string origin, string username)
+    {
+        return Encoding.UTF8.GetBytes("WGDot private repository v1\n"+origin+"\n"+username+"\n"+RepoFullName);
+    }
+
+    static Dictionary<string,object> SourceSettings()
+    {
+        if (!File.Exists(UpdateSourcePath)) return new Dictionary<string,object>{{"provider","github"}};
+        AiNoReparse(UpdateSourcePath);
+        var data=ReadJson(UpdateSourcePath);
+        if (data==null || (GetString(data,"provider")!="github" && GetString(data,"provider")!="gitea"))
+            throw new InvalidOperationException("Invalid update source settings; refusing to select a different provider.");
+        return data;
+    }
+
+    static UpdateProvider PrivateProvider(Dictionary<string,object> data)
+    {
+        string origin=ValidateGiteaOrigin(GetString(data,"origin")), username=GetString(data,"username");
+        if (!Regex.IsMatch(username,@"^[A-Za-z0-9_.-]{1,128}$"))
+            throw new InvalidOperationException("Configure a valid Gitea username first.");
+        string encoded=GetString(data,"protectedToken");
+        if (String.IsNullOrWhiteSpace(encoded)) throw new InvalidOperationException("Configure private Gitea credentials first.");
+        string token=Encoding.UTF8.GetString(ProtectedData.Unprotect(Convert.FromBase64String(encoded),
+            SourceEntropy(origin,username),DataProtectionScope.CurrentUser));
+        if (!Regex.IsMatch(token,@"^[A-Za-z0-9_-]{16,256}$"))
+            throw new InvalidOperationException("Invalid protected Gitea token.");
+        return new UpdateProvider{Name="gitea",Origin=origin,Username=username,Token=token};
+    }
+
+    static UpdateProvider CurrentProvider()
+    {
+        if (SourceTestOverride!=null) return SourceTestOverride;
+        var data=SourceSettings();
+        return GetString(data,"provider")=="gitea" ? PrivateProvider(data) : new UpdateProvider{Name="github"};
+    }
+
+    static string SourceLabel()
+    {
+        var provider=CurrentProvider();
+        return provider.Private ? "Forgejo/Gitea ("+provider.Origin+")" : "GitHub";
+    }
+
+    static string ProviderKey()
+    {
+        var p=CurrentProvider();
+        return p.Private ? p.Origin : "github";
+    }
+
+    static void RequireProviderChangeIdle()
+    {
+        if (IsAdministrator()) throw new InvalidOperationException("Manage update sources in a non-elevated terminal.");
+        if (!String.IsNullOrEmpty(TestRootOverride)) throw new InvalidOperationException("Live source changes disabled under an isolated test root.");
+        var bootstrap=ReadJson(BootstrapStatePath);
+        if ((bootstrap!=null && !String.IsNullOrEmpty(GetString(bootstrap,"runtimeSyncPendingRevision"))) ||
+            File.Exists(GitStatePath) || IsStagedRuntimeProcess())
+            throw new InvalidOperationException("Finish pending runtime synchronization and return from Git testing before changing sources. Restart WGDot if runtime refresh is staged.");
+    }
+
+    static string ReadSourceToken()
+    {
+        if (Console.IsInputRedirected) throw new InvalidOperationException("Enter a read-only token in a real terminal.");
+        Console.Write("Read-only private repository token (hidden): ");
+        var value=new StringBuilder();
+        while(true)
+        {
+            var k=Console.ReadKey(true);
+            if(k.Key==ConsoleKey.Enter)break;
+            if(k.Key==ConsoleKey.Escape){Console.WriteLine();return "";}
+            if(k.Key==ConsoleKey.Backspace){if(value.Length>0)value.Length--;continue;}
+            if(!Char.IsControl(k.KeyChar)&&value.Length<256)value.Append(k.KeyChar);
+        }
+        Console.WriteLine();
+        return value.ToString();
+    }
+
+    static HttpWebResponse PrivateResponse(UpdateProvider p,string suffix)
+    {
+        if (!p.Private || String.IsNullOrEmpty(p.Origin) || ValidateGiteaOrigin(p.Origin)!=p.Origin)
+            throw new InvalidOperationException("Invalid private update origin.");
+        if (String.IsNullOrEmpty(suffix)==false && !suffix.StartsWith("/",StringComparison.Ordinal))
+            throw new ArgumentException("Invalid repository API path.");
+        var request=(HttpWebRequest)WebRequest.Create(p.Origin+"/api/v1/repos/"+RepoFullName+suffix);
+        request.AllowAutoRedirect=false;
+        request.Timeout=30000;
+        request.ReadWriteTimeout=60000;
+        request.UserAgent="WGDot";
+        request.Headers[HttpRequestHeader.Authorization]="token "+p.Token;
+        var response=(HttpWebResponse)request.GetResponse();
+        if(response.StatusCode!=HttpStatusCode.OK){response.Dispose();throw new InvalidOperationException("Private repository returned a non-success response; no fallback.");}
+        return response;
+    }
+
+    static Dictionary<string,object> PrivateJson(UpdateProvider p,string suffix)
+    {
+        using(var response=PrivateResponse(p,suffix))
+        using(var reader=new StreamReader(response.GetResponseStream(),Encoding.UTF8))
+            return AsDictionary(Json.DeserializeObject(reader.ReadToEnd()));
+    }
+
+    static void PrivateDownload(UpdateProvider p,string suffix,string destination)
+    {
+        using(var response=PrivateResponse(p,suffix))
+        using(var input=response.GetResponseStream())
+        using(var output=new FileStream(destination,FileMode.Create,FileAccess.Write,FileShare.None))
+            input.CopyTo(output);
+    }
+
+    static void VerifyPrivateRepository(UpdateProvider p)
+    {
+        var repo=PrivateJson(p,"");
+        if (GetString(repo,"full_name")!=RepoFullName || GetBool(repo,"archived"))
+            throw new InvalidOperationException("Gitea repository identity did not match WGDot.");
+    }
+
+    static void ConfigurePrivateSource(string origin,string username)
+    {
+        RequireProviderChangeIdle();
+        origin=ValidateGiteaOrigin(origin);
+        if(!Regex.IsMatch(username,@"^[A-Za-z0-9_.-]{1,128}$"))throw new ArgumentException("Invalid Gitea username.");
+        var data=SourceSettings();
+        if(GetString(data,"provider")=="gitea" && GetString(data,"origin")!=origin)
+            throw new InvalidOperationException("Select GitHub before replacing the active private origin.");
+        Console.WriteLine("Repository: "+origin+"/"+RepoFullName);
+        if(!AiConfirm("Configure credentials for this trusted repository?"))return;
+        string token=ReadSourceToken();
+        if(String.IsNullOrEmpty(token))return;
+        if(!Regex.IsMatch(token,@"^[A-Za-z0-9_-]{16,256}$"))throw new ArgumentException("Invalid token format.");
+        VerifyPrivateRepository(new UpdateProvider{Name="gitea",Origin=origin,Username=username,Token=token});
+        data["origin"]=origin;data["username"]=username;
+        data["protectedToken"]=Convert.ToBase64String(ProtectedData.Protect(Encoding.UTF8.GetBytes(token),
+            SourceEntropy(origin,username),DataProtectionScope.CurrentUser));
+        WriteJson(UpdateSourcePath,data);
+        Console.WriteLine("Private credentials verified and protected for this Windows user. Select Forgejo explicitly to use them.");
+    }
+
+    static void SelectUpdateSource(string name)
+    {
+        RequireProviderChangeIdle();
+        // Preserve the legacy provider identifier for existing stable runtimes.
+        if(name=="forgejo")name="gitea";
+        if(name!="github"&&name!="gitea")throw new ArgumentException("Select github or forgejo.");
+        var data=SourceSettings();
+        if(name=="gitea")VerifyPrivateRepository(PrivateProvider(data));
+        data["provider"]=name;
+        WriteJson(UpdateSourcePath,data);
+        Console.WriteLine("Selected update source: "+SourceLabel()+".");
+        Console.WriteLine("Credentials remain available; no managed files were changed.");
+    }
+
+    static int SourceFromArgs(string[] args)
+    {
+        if(args.Length==0){SourceMenu();return 0;}
+        if(args.Length==1&&args[0]=="status"){Console.WriteLine("Update source: "+SourceLabel());return 0;}
+        if(args.Length==2&&args[0]=="select"){SelectUpdateSource(args[1]);return 0;}
+        if(args.Length==3&&(args[0]=="forgejo"||args[0]=="gitea")){ConfigurePrivateSource(args[1],args[2]);return 0;}
+        throw new ArgumentException("Usage: wgdot source [status|select github|select forgejo|forgejo HTTPS_ORIGIN USERNAME] (legacy gitea alias supported)");
+    }
+
+    static void SourceMenu()
+    {
+        while(true)
+        {
+            int choice=ReadGroupedChoice("update-source","Update source: "+SourceLabel(),new List<string>{
+                "Select GitHub","Select private Forgejo/Gitea","Configure private credentials","Back"},0,null);
+            if(choice<0||choice==3)return;
+            try
+            {
+                if(choice==0)SelectUpdateSource("github");
+                if(choice==1)SelectUpdateSource("forgejo");
+                if(choice==2)ConfigurePrivateSource(AiInput("Trusted private HTTPS origin"),AiInput("Private repository username"));
+            }
+            catch(Exception ex){Console.WriteLine("Source change failed: "+ex.Message);}
+            Pause();
+        }
+    }
+
+    static string RuntimeTrackingRef(Dictionary<string,object> state)
+    {
+        string recorded=GetString(state,"sourceProvider");
+        if(String.IsNullOrEmpty(recorded))recorded="github";
+        if(recorded!=ProviderKey())return "main";
+        string reference=GetString(state,"sourceRef");
+        return String.IsNullOrWhiteSpace(reference) ? "main" : reference;
+    }
+
+    static bool SupportsUpdateProviders(string path)
+    {
+        return File.ReadAllText(path).Contains("const int UpdateSourceProtocol = 1;");
+    }
+
+    static string VerifyFullRevision(string revision)
+    {
+        if(!Regex.IsMatch(revision??"","^[0-9a-fA-F]{40}$"))throw new InvalidOperationException("Source did not resolve to a full commit SHA.");
+        return revision.ToLowerInvariant();
+    }
+
+    static Dictionary<string,object> ResolvePrivateRelease(UpdateProvider p)
+    {
+        VerifyPrivateRepository(p);
+        var release=PrivateJson(p,"/releases/latest");
+        string tag=ValidatePrivateReleaseTag(release);
+        return ParsePrivateRelease(release,PrivateJson(p,"/tags/"+Uri.EscapeDataString(tag)));
+    }
+
+    static string ValidatePrivateReleaseTag(Dictionary<string,object> release)
+    {
+        string tag=GetString(release,"tag_name");
+        if(GetBool(release,"draft")||GetBool(release,"prerelease")||!Regex.IsMatch(tag,StableTagPattern))
+            throw new InvalidOperationException("Gitea did not return a published WGDot semantic stable release.");
+        return tag;
+    }
+
+    static Dictionary<string,object> ParsePrivateRelease(Dictionary<string,object> release,Dictionary<string,object> info)
+    {
+        string tag=ValidatePrivateReleaseTag(release);
+        if(GetString(info,"name")!=tag)throw new InvalidOperationException("Gitea release tag identity mismatch.");
+        return new Dictionary<string,object>{{"tag",tag},{"revision",VerifyFullRevision(GetString(GetDictionary(info,"commit"),"sha"))},
+            {"publishedAt",GetString(release,"published_at")}};
+    }
+
+    static string PrivateRawSuffix(string revision,string relativePath)
+    {
+        VerifyFullRevision(revision);
+        string[] segments=relativePath.Replace('\\','/').Split('/');
+        if(segments.Any(x=>String.IsNullOrWhiteSpace(x)||x=="."||x==".."))
+            throw new ArgumentException("Unsafe private raw source path.");
+        return "/raw/"+String.Join("/",segments.Select(Uri.EscapeDataString).ToArray())+"?ref="+revision;
+    }
+
+    static void DownloadRuntimeSource(string revision,string destination)
+    {
+        var p=CurrentProvider();
+        if(p.Private)PrivateDownload(p,PrivateRawSuffix(revision,"wgdot/wgdot-native.cs"),destination);
+        else
+        {
+            using(var client=new WebClient())
+            {
+                client.Headers[HttpRequestHeader.UserAgent]="wgdot";
+                client.DownloadFile(RawRepositoryUrl(revision,"wgdot/wgdot-native.cs"),destination);
+            }
+        }
+    }
+
+    static string RevisionCacheKey(string revision)
+    {
+        var p=CurrentProvider();
+        return p.Private ? "g-"+Sha256Bytes(Encoding.UTF8.GetBytes(p.Origin+"\n"+revision)).Substring(0,32) : revision;
+    }
+
+    static string GitVerifyRoot()
+    {
+        return Path.Combine(CacheRoot,CurrentProvider().CachePrefix+"git-verify");
+    }
+
+    static ProcResult RunSourceGit(string args)
+    {
+        var p=CurrentProvider();
+        if(!p.Private)return Run("git.exe",args,null);
+        return RunCaptured("git.exe",args,null,180000,p);
+    }
+
+    static void VerifyGitRemote(string root)
+    {
+        var remote=Run("git.exe","-C "+Q(root)+" remote get-url origin",null);
+        if(remote.ExitCode!=0||remote.StdOut.Trim()!=CurrentProvider().Remote)
+            throw new InvalidOperationException("Git source cache origin mismatch. No fetch or checkout performed.");
+    }
+
+    static int PrivateSourceSelfTest(string[] args)
+    {
+        if(String.IsNullOrWhiteSpace(TestRootOverride))throw new InvalidOperationException("Private source self-test requires an isolated root.");
+        string origin=ValidateGiteaOrigin(GetOption(args,"--origin"));
+        string token=Environment.GetEnvironmentVariable("WGDOT_SOURCE_TEST_TOKEN");
+        if(String.IsNullOrEmpty(token))throw new InvalidOperationException("Private source test credential missing.");
+        Environment.SetEnvironmentVariable("WGDOT_SOURCE_TEST_TOKEN",null);
+        string branch=GetOption(args,"--branch"), revision=VerifyFullRevision(GetOption(args,"--revision"));
+        SourceTestOverride=new UpdateProvider{Name="gitea",Origin=origin,Username="x-access-token",Token=token};
+        VerifyPrivateRepository(SourceTestOverride);
+        VerifyFullRevision(ResolveBranchHeadViaApi(branch));
+        string source=PrepareRevisionArchive(revision);
+        if(GetList(ReadManifest(source),"components").Count==0)throw new InvalidOperationException("Missing private archive manifest.");
+        string raw=Path.Combine(CacheRoot,"private-source-probe.cs");
+        DownloadRuntimeSource(revision,raw);
+        if(!SupportsUpdateProviders(raw)||Sha256OrNull(raw)!=Sha256OrNull(Path.Combine(source,"wgdot","wgdot-native.cs")))
+            throw new InvalidOperationException("Private runtime raw/archive mismatch.");
+        string gitRevision=ResolveGitRevision(branch,revision);
+        string gitSource=PrepareGitSource(gitRevision);
+        var gitHead=Run("git.exe","-C "+Q(gitSource)+" rev-parse HEAD",null);
+        var blob=Run("git.exe","-C "+Q(gitSource)+" rev-parse "+revision+":wgdot/wgdot-native.cs",null);
+        var rawBlob=Run("git.exe","-C "+Q(gitSource)+" hash-object --no-filters "+Q(raw),null);
+        var checkoutBlob=Run("git.exe","-C "+Q(gitSource)+" hash-object --no-filters "+Q(Path.Combine(gitSource,"wgdot","wgdot-native.cs")),null);
+        if(gitRevision!=revision||gitHead.ExitCode!=0||gitHead.StdOut.Trim()!=revision||
+            blob.ExitCode!=0||rawBlob.ExitCode!=0||checkoutBlob.ExitCode!=0||
+            blob.StdOut.Trim()!=rawBlob.StdOut.Trim()||blob.StdOut.Trim()!=checkoutBlob.StdOut.Trim()||
+            Sha256OrNull(Path.Combine(gitSource,"wgdot","wgdot-native.cs"))!=Sha256OrNull(raw))
+            throw new InvalidOperationException("Private Git source identity mismatch: expected commit "+revision+
+                "; checkout "+gitHead.StdOut.Trim()+"; committed blob "+blob.StdOut.Trim()+
+                "; raw blob "+rawBlob.StdOut.Trim()+"; checkout blob "+checkoutBlob.StdOut.Trim()+".");
+        // Exercise release/tag validation without requiring a release to exist before publication.
+        var tag=PrivateJson(SourceTestOverride,"/tags/v4.9.0");
+        var release=new Dictionary<string,object>{{"tag_name","v4.9.0"},{"draft",false},{"prerelease",false}};
+        if(GetString(ParsePrivateRelease(release,tag),"revision")!="f3f7442d6cb636c44460e1affee2b4dd57756ea5")
+            throw new InvalidOperationException("Known immutable private tag did not resolve to its expected commit.");
+        foreach(string flag in new[]{"draft","prerelease"})
+        {
+            release[flag]=true;
+            bool refused=false;
+            try{ParsePrivateRelease(release,tag);}catch(InvalidOperationException){refused=true;}
+            if(!refused)throw new InvalidOperationException("Unpublished private release accepted.");
+            release[flag]=false;
+        }
+        release["tag_name"]="v4.9.1";
+        bool mismatch=false;
+        try{ParsePrivateRelease(release,tag);}catch(InvalidOperationException){mismatch=true;}
+        if(!mismatch)throw new InvalidOperationException("Wrong private tag accepted.");
+        // Verify encryption/decryption with a disposable dummy credential, not the CI token.
+        var sample=new Dictionary<string,object>{{"provider","gitea"},{"origin",origin},{"username","fixture"}};
+        const string dummy="dummy_readonly_token_fixture";
+        sample["protectedToken"]=Convert.ToBase64String(ProtectedData.Protect(Encoding.UTF8.GetBytes(dummy),
+            SourceEntropy(origin,"fixture"),DataProtectionScope.CurrentUser));
+        if(PrivateProvider(sample).Token!=dummy)throw new InvalidOperationException("Credential protection roundtrip failed.");
+        foreach(string invalid in new[]{"http://example.net","https://user:pass@example.net","https://example.net/path","https://example.net/?key=x","https://github.com"})
+        {
+            bool rejected=false;
+            try{ValidateGiteaOrigin(invalid);}catch(ArgumentException){rejected=true;}
+            if(!rejected)throw new InvalidOperationException("Unsafe private origin accepted.");
+        }
+        Console.WriteLine("PASS: authenticated private repository identity, exact branch, archive, raw runtime and Git ancestry/checkout; release tag validation and credential protection.");
+        return 0;
+    }
+
     static SourceContext ResolveDefaultSource()
     {
         return ResolveDotsOnlySource();
@@ -2560,12 +4757,13 @@ class WgdotHidden
         var bootstrap = ReadJson(BootstrapStatePath);
         if (bootstrap != null)
         {
-            string sourceRef = GetString(bootstrap, "sourceRef");
-            bool explicitRefTesting = GetBool(bootstrap, "sourceExplicit");
+            string sourceRef = RuntimeTrackingRef(bootstrap);
+            string recordedProvider=GetString(bootstrap,"sourceProvider");
+            if(String.IsNullOrEmpty(recordedProvider))recordedProvider="github";
+            bool explicitRefTesting = recordedProvider==ProviderKey() && GetBool(bootstrap, "sourceExplicit");
             bool useRuntimeRef =
                 !String.IsNullOrWhiteSpace(sourceRef) &&
-                (explicitRefTesting ||
-                 !String.Equals(sourceRef, "main", StringComparison.OrdinalIgnoreCase));
+                (explicitRefTesting || !String.Equals(sourceRef, "main", StringComparison.OrdinalIgnoreCase));
 
             if (useRuntimeRef)
             {
@@ -2610,6 +4808,8 @@ class WgdotHidden
 
     static Dictionary<string, object> GetStableRelease()
     {
+        var provider=CurrentProvider();
+        if(provider.Private)return ResolvePrivateRelease(provider);
         var release = GetJsonUrl(ApiBase + "/releases/latest");
         if (GetBool(release, "draft") || GetBool(release, "prerelease"))
             throw new Exception("Latest release is not a normal published stable release.");
@@ -2657,6 +4857,13 @@ class WgdotHidden
     static string ResolveBranchHeadViaApi(string branch)
     {
         ValidateBranchName(branch);
+        var provider=CurrentProvider();
+        if(provider.Private)
+        {
+            var info=PrivateJson(provider,"/branches/"+Uri.EscapeDataString(branch));
+            if(GetString(info,"name")!=branch)throw new InvalidOperationException("Gitea branch identity mismatch.");
+            return VerifyFullRevision(GetString(GetDictionary(info,"commit"),"id"));
+        }
         var reference = GetJsonUrl(ApiBase + "/git/ref/heads/" + branch);
         var obj = GetDictionary(reference, "object");
         string sha = GetString(obj, "sha");
@@ -2737,14 +4944,14 @@ class WgdotHidden
         if (!String.IsNullOrWhiteSpace(parent))
             Directory.CreateDirectory(parent);
 
-        client.DownloadFile(
-            RawRepositoryUrl(revision, relativePath),
-            destination);
+        var p=CurrentProvider();
+        if(p.Private)PrivateDownload(p,PrivateRawSuffix(revision,relativePath),destination);
+        else client.DownloadFile(RawRepositoryUrl(revision, relativePath),destination);
     }
 
     static string PrepareRawRevisionSource(string revision)
     {
-        string rawRoot = Path.Combine(CacheRoot, "raw-revision-" + revision);
+        string rawRoot = Path.Combine(CacheRoot, "raw-revision-" + RevisionCacheKey(revision));
         string marker = Path.Combine(rawRoot, ".wgdot-raw-source");
         string manifestPath = Path.Combine(rawRoot, "wgdot", "manifest.json");
 
@@ -2845,7 +5052,7 @@ class WgdotHidden
                 StringComparison.Ordinal))
             return PrepareRawRevisionSource(revision);
 
-        string revisionRoot = Path.Combine(CacheRoot, "revision-" + revision);
+        string revisionRoot = Path.Combine(CacheRoot, "revision-" + RevisionCacheKey(revision));
         string marker = Path.Combine(revisionRoot, ".wgdot-source");
 
         if (File.Exists(marker))
@@ -2856,8 +5063,8 @@ class WgdotHidden
                 return cached;
         }
 
-        string zipPath = Path.Combine(CacheRoot, revision + ".zip");
-        string extractRoot = Path.Combine(CacheRoot, "extract-" + revision);
+        string zipPath = Path.Combine(CacheRoot, RevisionCacheKey(revision) + ".zip");
+        string extractRoot = Path.Combine(CacheRoot, "extract-" + RevisionCacheKey(revision));
 
         SafeDeleteFile(zipPath);
         SafeDeleteDirectory(extractRoot);
@@ -2867,18 +5074,22 @@ class WgdotHidden
         Exception archiveFailure = null;
         try
         {
-            string url =
-                "https://github.com/" + RepoFullName + "/archive/" + revision + ".zip";
-            using (var client = new WebClient())
+            var provider=CurrentProvider();
+            if(provider.Private)PrivateDownload(provider,"/archive/"+revision+".zip",zipPath);
+            else
             {
-                client.Headers[HttpRequestHeader.UserAgent] = "wgdot";
-                client.DownloadFile(url, zipPath);
+                string url="https://github.com/"+RepoFullName+"/archive/"+revision+".zip";
+                using(var client=new WebClient())
+                {
+                    client.Headers[HttpRequestHeader.UserAgent]="wgdot";
+                    client.DownloadFile(url,zipPath);
+                }
             }
 
             ZipFile.ExtractToDirectory(zipPath, extractRoot);
             string[] children = Directory.GetDirectories(extractRoot);
             if (children.Length != 1)
-                throw new Exception("Unexpected GitHub archive layout.");
+                throw new Exception("Unexpected selected-provider archive layout.");
 
             string source = children[0];
             if (!File.Exists(Path.Combine(source, "wgdot", "manifest.json")))
@@ -2905,7 +5116,7 @@ class WgdotHidden
         {
             throw new Exception(
                 "Could not acquire WGDot revision " + revision +
-                " from either the GitHub archive endpoint or raw.githubusercontent.com. " +
+                " from the selected provider archive or raw endpoint (" + SourceLabel() + "). " +
                 "Archive error: " + archiveFailure.Message +
                 " Raw error: " + rawFailure.Message);
         }
@@ -7274,7 +9485,7 @@ class WgdotHidden
 
         while (true)
         {
-            int choice = ReadSingleChoice("Software / startup manager", items, 0);
+            int choice = ReadGroupedChoice("software-startup", "Software / startup manager", items, 0, null);
             if (choice < 0 || choice == 4) return 0;
 
             if (choice == 0)
@@ -16530,7 +18741,7 @@ class WgdotHidden
         var bootstrap = ReadJson(BootstrapStatePath);
         string installedRef = bootstrap == null ? "" : GetString(bootstrap, "sourceRef");
         string installedRevision = bootstrap == null ? "" : GetString(bootstrap, "sourceRevision");
-        if (String.Equals(installedRef, source.Branch, StringComparison.OrdinalIgnoreCase) &&
+        if (bootstrap!=null && GetString(bootstrap,"sourceProvider")==ProviderKey() && String.Equals(installedRef, source.Branch, StringComparison.OrdinalIgnoreCase) &&
             String.Equals(installedRevision, source.Revision, StringComparison.OrdinalIgnoreCase))
             return "";
 
@@ -16540,6 +18751,8 @@ class WgdotHidden
             "wgdot-native.cs");
         if (!File.Exists(sourcePath))
             throw new Exception("Git-testing runtime source missing: wgdot/wgdot-native.cs");
+        if(File.Exists(UpdateSourcePath)&&!SupportsUpdateProviders(sourcePath))
+            throw new InvalidOperationException("Selected Git revision predates update source support; no runtime replacement performed.");
 
         string nextExe = Path.Combine(
             CacheRoot,
@@ -16583,7 +18796,9 @@ class WgdotHidden
 
         var bootstrap = ReadJson(BootstrapStatePath) ?? new Dictionary<string, object>();
         bootstrap["sourceRef"] = source.Branch;
+        bootstrap["sourceProvider"] = ProviderKey();
         bootstrap["sourceExplicit"] = true;
+        bootstrap.Remove("localCheckoutOnly");
         bootstrap["runtimeSyncPendingRevision"] = source.Revision;
         bootstrap["runtimeSyncScheduledAt"] = DateTime.UtcNow.ToString("o");
         WriteJson(BootstrapStatePath, bootstrap);
@@ -16637,6 +18852,7 @@ class WgdotHidden
         string effectiveMode = (mode == "reset" || !hasBaseline) ? "reset" : "update";
         List<PlanItem> plan = GetPlan(source.Manifest, source.SourceRoot, selection, effectiveMode);
 
+        Console.WriteLine("Source: "+SourceLabel()+" @ "+source.Revision);
         ShowPlan(plan);
         ShowMigrations(source.Manifest, selection, true);
 
@@ -17244,6 +19460,7 @@ class WgdotHidden
             var config = new Dictionary<string, object>();
             config["mode"] = "stable";
             config["tag"] = source.Tag;
+            config["provider"] = ProviderKey();
             config["revision"] = source.Revision;
             config["appliedAt"] = DateTime.UtcNow.ToString("o");
             config["glazewmProfile"] = selection.GlazeProfile;
@@ -17269,6 +19486,7 @@ class WgdotHidden
             state["branch"] = source.Branch;
             state["revision"] = source.Revision;
             state["stableRelease"] = previousStable;
+            state["provider"] = ProviderKey();
             state["testedAt"] = DateTime.UtcNow.ToString("o");
             WriteJson(GitStatePath, state);
         }
@@ -17288,7 +19506,9 @@ class WgdotHidden
             ReadJson(BootstrapStatePath) ??
             new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
         state["sourceRef"] = "main";
+        state["sourceProvider"] = ProviderKey();
         state["sourceExplicit"] = false;
+        state.Remove("localCheckoutOnly");
         state.Remove("runtimeSyncPendingRevision");
         state.Remove("runtimeSyncScheduledAt");
         WriteJson(BootstrapStatePath, state);
@@ -17415,17 +19635,18 @@ class WgdotHidden
         RequireExecutable("git.exe", "Git is required for WGDot Git-testing mode.");
 
         Directory.CreateDirectory(CacheRoot);
-        string verifyRoot = Path.Combine(CacheRoot, "git-verify");
+        string verifyRoot = GitVerifyRoot();
 
         if (!Directory.Exists(Path.Combine(verifyRoot, ".git")))
         {
             if (Directory.Exists(verifyRoot)) Directory.Delete(verifyRoot, true);
-            ProcResult clone = Run("git.exe", "clone --filter=blob:none --no-checkout " + Q(RepoUrl) + " " + Q(verifyRoot), null);
+            ProcResult clone = RunSourceGit((CurrentProvider().Private ? "clone --config core.autocrlf=false --config core.eol=lf --no-checkout " : "clone --filter=blob:none --no-checkout ") + Q(CurrentProvider().Remote) + " " + Q(verifyRoot));
             if (clone.ExitCode != 0)
                 throw new Exception("Could not initialize Git-testing verification clone: " + LastUsefulLine(clone.StdErr));
         }
 
-        ProcResult fetch = Run("git.exe", "-C " + Q(verifyRoot) + " fetch --prune origin \"+refs/heads/*:refs/remotes/origin/*\"", null);
+        VerifyGitRemote(verifyRoot);
+        ProcResult fetch = RunSourceGit("-C " + Q(verifyRoot) + " fetch --prune origin \"+refs/heads/*:refs/remotes/origin/*\"");
         if (fetch.ExitCode != 0)
             throw new Exception("Could not fetch remote branches: " + LastUsefulLine(fetch.StdErr));
 
@@ -17467,17 +19688,18 @@ class WgdotHidden
         RequireExecutable("git.exe", "Git is required for WGDot Git-testing mode.");
 
         Directory.CreateDirectory(CacheRoot);
-        string verifyRoot = Path.Combine(CacheRoot, "git-verify");
+        string verifyRoot = GitVerifyRoot();
 
         if (!Directory.Exists(Path.Combine(verifyRoot, ".git")))
         {
             if (Directory.Exists(verifyRoot)) Directory.Delete(verifyRoot, true);
-            ProcResult clone = Run("git.exe", "clone --filter=blob:none --no-checkout " + Q(RepoUrl) + " " + Q(verifyRoot), null);
+            ProcResult clone = RunSourceGit((CurrentProvider().Private ? "clone --config core.autocrlf=false --config core.eol=lf --no-checkout " : "clone --filter=blob:none --no-checkout ") + Q(CurrentProvider().Remote) + " " + Q(verifyRoot));
             if (clone.ExitCode != 0)
                 throw new Exception("Could not initialize Git-testing verification clone: " + LastUsefulLine(clone.StdErr));
         }
 
-        ProcResult fetch = Run("git.exe", "-C " + Q(verifyRoot) + " fetch --prune origin \"+refs/heads/*:refs/remotes/origin/*\"", null);
+        VerifyGitRemote(verifyRoot);
+        ProcResult fetch = RunSourceGit("-C " + Q(verifyRoot) + " fetch --prune origin \"+refs/heads/*:refs/remotes/origin/*\"");
         if (fetch.ExitCode != 0)
             throw new Exception("Could not fetch remote branches: " + LastUsefulLine(fetch.StdErr));
 
@@ -17507,7 +19729,8 @@ class WgdotHidden
 
     static string PrepareGitSource(string revision)
     {
-        string verifyRoot = Path.Combine(CacheRoot, "git-verify");
+        string verifyRoot = GitVerifyRoot();
+        VerifyGitRemote(verifyRoot);
 
         ProcResult checkout = Run("git.exe", "-C " + Q(verifyRoot) + " checkout --force --detach " + Q(revision), null);
         if (checkout.ExitCode != 0)
@@ -17567,59 +19790,303 @@ class WgdotHidden
 
     static bool IsBackKey(ConsoleKey key)
     {
-        return key == ConsoleKey.Escape || key == ConsoleKey.Q;
+        return key == ConsoleKey.Escape || key == ConsoleKey.Q || key == ConsoleKey.B;
     }
 
-    static int ReadSingleChoice(string title, List<string> items, int initialIndex)
+    // All terminal choice screens use one renderer and input state machine.
+    // Only fixed action menus opt into remembered selection; transient choices
+    // and confirmations continue to use their caller-supplied defaults.
+    static readonly Dictionary<string, string> GroupedMenuSelection = new Dictionary<string, string>();
+
+    enum SelectorAction { Stay, Accept, Back, Toggle, All, None, Options }
+
+    sealed class SelectorState
     {
-        if (items == null || items.Count == 0) return -1;
-        int index = initialIndex >= 0 && initialIndex < items.Count ? initialIndex : 0;
-        const int pageSize = 18;
+        public int Index;
+        public string Number = "", Feedback = "";
 
-        while (true)
+        public SelectorState(int initial, int count)
         {
-            WriteTitle(title);
-
-            int start = 0;
-            if (items.Count > pageSize)
-            {
-                start = index - pageSize / 2;
-                if (start < 0) start = 0;
-                int maxStart = items.Count - pageSize;
-                if (start > maxStart) start = maxStart;
-            }
-            int end = Math.Min(items.Count, start + pageSize);
-
-            for (int i = start; i < end; i++)
-            {
-                if (i == index) Console.ForegroundColor = ConsoleColor.Cyan;
-                Console.WriteLine((i == index ? "> " : "  ") + items[i]);
-                Console.ResetColor();
-            }
-
-            if (items.Count > pageSize)
-            {
-                Console.WriteLine();
-                Console.ForegroundColor = ConsoleColor.DarkGray;
-                Console.WriteLine("Showing " + (start + 1) + "-" + end + " of " + items.Count);
-                Console.ResetColor();
-            }
-
-            Console.WriteLine();
-            Console.ForegroundColor = ConsoleColor.DarkGray;
-            Console.WriteLine("Up/Down: move   PgUp/PgDn: page   Enter: select   Q/Esc: back");
-            Console.ResetColor();
-
-            ConsoleKey key = Console.ReadKey(true).Key;
-            if (key == ConsoleKey.UpArrow) index = (index - 1 + items.Count) % items.Count;
-            else if (key == ConsoleKey.DownArrow) index = (index + 1) % items.Count;
-            else if (key == ConsoleKey.PageUp) index = Math.Max(0, index - pageSize);
-            else if (key == ConsoleKey.PageDown) index = Math.Min(items.Count - 1, index + pageSize);
-            else if (key == ConsoleKey.Home) index = 0;
-            else if (key == ConsoleKey.End) index = items.Count - 1;
-            else if (key == ConsoleKey.Enter) return index;
-            else if (IsBackKey(key)) return -1;
+            Index = initial >= 0 && initial < count ? initial : 0;
         }
+
+        public SelectorAction Handle(ConsoleKeyInfo key, int count, int pageSize,
+            bool multi, bool bulk, bool options)
+        {
+            Feedback = "";
+            if (IsBackKey(key.Key)) return SelectorAction.Back;
+            if (key.KeyChar >= '0' && key.KeyChar <= '9')
+            {
+                if (Number.Length < 6 && Number != "invalid") Number += key.KeyChar;
+                else Number = "invalid";
+                return SelectorAction.Stay;
+            }
+            if (key.Key == ConsoleKey.Backspace)
+            {
+                Number = Number == "invalid" ? "" :
+                    (Number.Length == 0 ? "" : Number.Substring(0,Number.Length-1));
+                return SelectorAction.Stay;
+            }
+            if (key.Key == ConsoleKey.Enter)
+            {
+                if (Number.Length == 0) return SelectorAction.Accept;
+                int chosen;
+                bool valid = Int32.TryParse(Number,out chosen) && chosen >= 1 && chosen <= count;
+                Number = "";
+                if (!valid) { Feedback = "Choose a listed number."; return SelectorAction.Stay; }
+                Index = chosen - 1;
+                // Number + Enter focuses a checkbox; it never accepts a whole
+                // checklist or implicitly enables a package or destructive action.
+                return multi ? SelectorAction.Stay : SelectorAction.Accept;
+            }
+
+            Number = "";
+            switch (key.Key)
+            {
+                case ConsoleKey.UpArrow: Index = (Index - 1 + count) % count; break;
+                case ConsoleKey.DownArrow: Index = (Index + 1) % count; break;
+                case ConsoleKey.PageUp: Index = Math.Max(0,Index-Math.Max(1,pageSize)); break;
+                case ConsoleKey.PageDown: Index = Math.Min(count-1,Index+Math.Max(1,pageSize)); break;
+                case ConsoleKey.Home: Index = 0; break;
+                case ConsoleKey.End: Index = count-1; break;
+                case ConsoleKey.Spacebar: if (multi) return SelectorAction.Toggle; break;
+                case ConsoleKey.A: if (multi && bulk) return SelectorAction.All; break;
+                case ConsoleKey.N: if (multi && bulk) return SelectorAction.None; break;
+                default: if (multi && options && IsBrowserOptionsKey(key.Key)) return SelectorAction.Options; break;
+            }
+            return SelectorAction.Stay;
+        }
+    }
+
+    sealed class SelectorRow
+    {
+        public string Text;
+        public int ActionIndex = -1;
+    }
+
+    sealed class SelectorPage
+    {
+        public List<SelectorRow> Rows = new List<SelectorRow>();
+        public int First, Last, VisibleActions;
+        public List<string> Header = new List<string>(), Detail = new List<string>(), Footer = new List<string>();
+    }
+
+    static List<string> WrapSelectorText(string value, int width)
+    {
+        var result = new List<string>();
+        width = Math.Max(1,width);
+        foreach (string original in (value ?? "").Replace("\r","").Split('\n'))
+        {
+            string remaining = original;
+            while (remaining.Length > width)
+            {
+                int cut = remaining.LastIndexOf(' ',width-1,width);
+                if (cut <= 0) cut = width;
+                result.Add(remaining.Substring(0,cut));
+                remaining = remaining.Substring(cut).TrimStart(' ');
+            }
+            result.Add(remaining);
+        }
+        return result;
+    }
+
+    static string ClipSelectorText(string value, int width)
+    {
+        return value.Length <= width ? value : (width > 3 ? value.Substring(0,width-3)+"..." : value.Substring(0,width));
+    }
+
+    static SelectorPage BuildSelectorPage(string title, string notice, List<string> labels,
+        SelectorState state, Dictionary<int,string> groups, int width, int height, string help,
+        string selectionSummary)
+    {
+        // Match Awtarchy's compact width and keep disclosures/selected labels
+        // complete even when an exceptionally short terminal must scroll.
+        width = Math.Max(1,Math.Min(100,width-1));
+        var page = new SelectorPage();
+        page.Header.AddRange(WrapSelectorText(title,width));
+        if (!String.IsNullOrWhiteSpace(notice))
+        {
+            page.Header.Add("");
+            page.Header.AddRange(WrapSelectorText(notice,width));
+        }
+        int digits = labels.Count.ToString(CultureInfo.InvariantCulture).Length;
+        int selectedRow = 0;
+        for (int i=0;i<labels.Count;i++)
+        {
+            string heading;
+            if (groups!=null && groups.TryGetValue(i,out heading))
+            {
+                if(i!=0)page.Rows.Add(new SelectorRow{Text=""});
+                foreach(string line in WrapSelectorText("  -- "+heading+" --",width))
+                    page.Rows.Add(new SelectorRow{Text=line});
+            }
+            string prefix=(i==state.Index?"> ":"  ")+(i+1).ToString(CultureInfo.InvariantCulture).PadLeft(Math.Max(2,digits))+". ";
+            string full=prefix+labels[i];
+            if(i==state.Index)
+            {
+                selectedRow=page.Rows.Count;
+                if(full.Length>width)page.Detail.AddRange(WrapSelectorText("Selected: "+labels[i],width));
+            }
+            page.Rows.Add(new SelectorRow{Text=ClipSelectorText(full,width),ActionIndex=i});
+        }
+        if(!String.IsNullOrEmpty(selectionSummary))page.Footer.AddRange(WrapSelectorText(selectionSummary,width));
+        if(state.Number.Length>0)page.Footer.AddRange(WrapSelectorText("Number: "+state.Number,width));
+        else if(state.Feedback.Length>0)page.Footer.AddRange(WrapSelectorText(state.Feedback,width));
+        page.Footer.AddRange(WrapSelectorText(help,width));
+
+        // Reserve title, blank lines, and a range indicator. Page by rendered
+        // rows (including headings), not by the number of selectable actions.
+        int visible=Math.Max(1,Math.Min(page.Rows.Count,height-page.Header.Count-page.Detail.Count-page.Footer.Count-5));
+        page.First=selectedRow/visible*visible;
+        page.Last=Math.Min(page.Rows.Count,page.First+visible);
+        page.First=Math.Max(0,page.Last-visible);
+        page.VisibleActions=Math.Max(1,page.Rows.Skip(page.First).Take(page.Last-page.First).Count(r=>r.ActionIndex>=0));
+        return page;
+    }
+
+    static void DrawSelectorPage(SelectorPage page,int index)
+    {
+        WriteTitle(null);
+        Console.ForegroundColor=ConsoleColor.DarkGray;
+        foreach(string line in page.Header)Console.WriteLine(line);
+        Console.ResetColor();
+        Console.WriteLine();
+        for(int i=page.First;i<page.Last;i++)
+        {
+            var row=page.Rows[i];
+            if(row.ActionIndex==index)Console.ForegroundColor=ConsoleColor.Cyan;
+            else if(row.ActionIndex<0)Console.ForegroundColor=ConsoleColor.DarkGray;
+            Console.WriteLine(row.Text);
+            Console.ResetColor();
+        }
+        Console.ForegroundColor=ConsoleColor.DarkGray;
+        if(page.First>0||page.Last<page.Rows.Count)
+            Console.WriteLine("Lines "+(page.First+1)+"-"+page.Last+" of "+page.Rows.Count);
+        foreach(string line in page.Detail)Console.WriteLine(line);
+        Console.WriteLine();
+        foreach(string line in page.Footer)Console.WriteLine(line);
+        Console.ResetColor();
+    }
+
+    static int RunSelector(string title, string notice, Func<List<string>> getLabels,
+        int initialIndex, Dictionary<int,string> groups, List<ChoiceItem> checks,
+        bool bulk, Action<int> openOptions)
+    {
+        if(Console.IsInputRedirected)throw new InvalidOperationException("An interactive terminal is required.");
+        var labels=getLabels();
+        if(labels.Count==0)return -1;
+        var state=new SelectorState(initialIndex,labels.Count);
+        bool multi=checks!=null;
+        string help="Up/Down, PgUp/PgDn, Home/End | Q/B/Esc: back";
+        help+=multi ? "\nNumber + Enter: focus | Space: toggle | Enter: accept" :
+            "\nNumber + Enter / Enter: select";
+        if(multi && bulk)help+=" | A: all | N: none";
+        if(openOptions!=null)help+=" | E: extensions/options";
+
+        while(true)
+        {
+            labels=getLabels();
+            if(labels.Count==0)return -1;
+            state.Index=Math.Max(0,Math.Min(labels.Count-1,state.Index));
+            int width=100,height=24;
+            try{width=Console.WindowWidth;height=Console.WindowHeight;}catch{}
+            var page=BuildSelectorPage(title,notice,labels,state,groups,width,height,help,
+                multi ? "Selected: "+checks.Count(x=>x.Selected)+"/"+checks.Count : "");
+            DrawSelectorPage(page,state.Index);
+            switch(state.Handle(Console.ReadKey(true),labels.Count,page.VisibleActions,multi,bulk,openOptions!=null))
+            {
+                case SelectorAction.Accept: return state.Index;
+                case SelectorAction.Back: return -1;
+                case SelectorAction.Toggle: checks[state.Index].Selected=!checks[state.Index].Selected; break;
+                case SelectorAction.All: foreach(var item in checks)item.Selected=true; break;
+                case SelectorAction.None: foreach(var item in checks)item.Selected=false; break;
+                case SelectorAction.Options: openOptions(state.Index); break;
+            }
+        }
+    }
+
+    static int ReadGroupedChoice(string id,string title,List<string> items,int initialIndex,Dictionary<int,string> groups)
+    {
+        if(items==null||items.Count==0)return -1;
+        string remembered;
+        if(!String.IsNullOrEmpty(id)&&GroupedMenuSelection.TryGetValue(id,out remembered))
+        {
+            int previous=items.IndexOf(remembered);
+            if(previous>=0)initialIndex=previous;
+        }
+        int selected=RunSelector(title,null,()=>items,initialIndex,groups,null,false,null);
+        if(selected>=0&&!String.IsNullOrEmpty(id)&&items[selected]!="Back"&&items[selected]!="Exit"&&items[selected]!="Cancel")
+            GroupedMenuSelection[id]=items[selected];
+        return selected;
+    }
+
+    static int ReadSingleChoice(string title,List<string> items,int initialIndex)
+    {
+        return ReadGroupedChoice(null,title,items,initialIndex,null);
+    }
+
+    static List<ChoiceItem> ReadChecklist(string title,string notice,List<ChoiceItem> items,
+        bool bulk,Func<ChoiceItem,string> suffix,Action<int> openOptions)
+    {
+        if(items==null||items.Count==0)return items;
+        int selected=RunSelector(title,notice,()=>items.Select(x=>
+            (x.Selected?"[x] ":"[ ] ")+x.Label+(suffix==null?"":suffix(x))).ToList(),
+            0,null,items,bulk,openOptions);
+        // Existing nested package/browser screens intentionally retain edits
+        // on Back; their callers still decide whether to commit or discard.
+        return selected<0 ? null : items;
+    }
+
+    static void SelectorSelfTest()
+    {
+        var state=new SelectorState(0,14);
+        Func<ConsoleKey,char,ConsoleKeyInfo> key=(k,c)=>new ConsoleKeyInfo(c,k,false,false,false);
+        Action<bool,string> check=(ok,label)=>{if(!ok)throw new InvalidOperationException("Selector self-test: "+label);};
+        check(state.Handle(key(ConsoleKey.UpArrow,'\0'),14,4,false,false,false)==SelectorAction.Stay&&state.Index==13,"up wrap");
+        state.Handle(key(ConsoleKey.DownArrow,'\0'),14,4,false,false,false);
+        check(state.Index==0,"down wrap");
+        state.Handle(key(ConsoleKey.PageDown,'\0'),14,4,false,false,false);
+        check(state.Index==4,"page down");
+        state.Handle(key(ConsoleKey.PageUp,'\0'),14,4,false,false,false);
+        check(state.Index==0,"page up");
+        state.Handle(key(ConsoleKey.End,'\0'),14,4,false,false,false);
+        check(state.Index==13,"end");
+        state.Handle(key(ConsoleKey.Home,'\0'),14,4,false,false,false);
+        check(state.Index==0,"home");
+        state.Handle(key(ConsoleKey.D1,'1'),14,4,false,false,false);
+        state.Handle(key(ConsoleKey.D4,'4'),14,4,false,false,false);
+        check(state.Handle(key(ConsoleKey.Enter,'\r'),14,4,false,false,false)==SelectorAction.Accept&&state.Index==13,"number select");
+        state.Handle(key(ConsoleKey.D9,'9'),14,4,false,false,false);
+        state.Handle(key(ConsoleKey.D9,'9'),14,4,false,false,false);
+        check(state.Handle(key(ConsoleKey.Enter,'\r'),14,4,false,false,false)==SelectorAction.Stay&&state.Index==13&&state.Feedback.Length>0,"invalid number does not select");
+        state.Handle(key(ConsoleKey.D1,'1'),14,4,true,true,true);
+        state.Handle(key(ConsoleKey.D2,'2'),14,4,true,true,true);
+        state.Handle(key(ConsoleKey.Backspace,'\b'),14,4,true,true,true);
+        check(state.Handle(key(ConsoleKey.Enter,'\r'),14,4,true,true,true)==SelectorAction.Stay&&state.Index==0,"number focuses checkbox without accepting");
+        check(state.Handle(key(ConsoleKey.Spacebar,' '),14,4,true,true,true)==SelectorAction.Toggle,"checkbox toggle");
+        check(state.Handle(key(ConsoleKey.A,'a'),14,4,true,true,true)==SelectorAction.All,"bulk all");
+        check(state.Handle(key(ConsoleKey.N,'n'),14,4,true,true,true)==SelectorAction.None,"bulk none");
+        check(state.Handle(key(ConsoleKey.A,'a'),14,4,true,false,true)==SelectorAction.Stay,"no bulk in browser options");
+        check(state.Handle(key(ConsoleKey.E,'e'),14,4,true,false,true)==SelectorAction.Options,"browser E");
+        check(state.Handle(key(ConsoleKey.E,'e'),14,4,true,true,false)==SelectorAction.Stay,"E disabled on ordinary checklist");
+        foreach(var back in new[]{ConsoleKey.Q,ConsoleKey.B,ConsoleKey.Escape})
+            check(state.Handle(key(back,'\0'),14,4,true,true,false)==SelectorAction.Back,"back key "+back);
+        check(state.Handle(key(ConsoleKey.Enter,'\r'),14,4,true,true,false)==SelectorAction.Accept,"checkbox accept");
+        var labels=Enumerable.Range(1,14).Select(i=>"Action "+i).ToList();
+        labels[8]=new string('X',120);
+        state.Index=8;
+        foreach(int width in new[]{20,40,80,140})
+        foreach(int height in new[]{8,12,24,60})
+        {
+            var page=BuildSelectorPage("Title","Important notice",labels,state,
+                new Dictionary<int,string>{{0,"First"},{4,"Second"},{8,"Third"}},width,height,"Help","Selected: 0/14");
+            check(page.Rows.Count(x=>x.ActionIndex>=0)==14,"groups not selectable");
+            check(page.Rows.Skip(page.First).Take(page.Last-page.First).Any(x=>x.ActionIndex==8),"selected row always visible");
+            check(page.Rows.All(x=>x.Text.Length<=Math.Min(100,width-1)),"row width");
+            check(page.Detail.Count>0&&String.Concat(page.Detail).Contains(new string('X',120)),"full selected label");
+            check(page.VisibleActions>=1,"page navigation step");
+        }
+        Console.WriteLine("WGDot shared selector self-test passed.");
     }
 
     static string PackageCategoryLabel(string category)
@@ -17675,60 +20142,21 @@ class WgdotHidden
         int index = 0;
         while (true)
         {
-            WriteTitle(title);
-
-            for (int i = 0; i < categories.Count; i++)
+            var labels=categories.Select(category=>
             {
-                string category = categories[i];
-                List<ChoiceItem> group = items
-                    .Where(x => String.Equals(x.Category, category, StringComparison.OrdinalIgnoreCase))
-                    .ToList();
-                int selected = group.Count(x => x.Selected);
-
-                if (i == index) Console.ForegroundColor = ConsoleColor.Cyan;
-                Console.WriteLine((i == index ? "> " : "  ") +
-                    PackageCategoryLabel(category) +
-                    "  [" + selected + "/" + group.Count + "]");
-                Console.ResetColor();
-            }
-
-            int doneIndex = categories.Count;
-            if (index == doneIndex) Console.ForegroundColor = ConsoleColor.Cyan;
-            Console.WriteLine((index == doneIndex ? "> " : "  ") +
-                "Done  [" + items.Count(x => x.Selected) + "/" + items.Count + " selected]");
-            Console.ResetColor();
-
-            Console.WriteLine();
-            Console.ForegroundColor = ConsoleColor.DarkGray;
-            Console.WriteLine("Enter: open category / finish   Q/Esc: back");
-            Console.ResetColor();
-
-            ConsoleKey key = Console.ReadKey(true).Key;
-            int count = categories.Count + 1;
-            if (key == ConsoleKey.UpArrow) index = (index - 1 + count) % count;
-            else if (key == ConsoleKey.DownArrow) index = (index + 1) % count;
-            else if (key == ConsoleKey.Home) index = 0;
-            else if (key == ConsoleKey.End) index = doneIndex;
-            else if (IsBackKey(key)) return null;
-            else if (key == ConsoleKey.Enter)
-            {
-                if (index == doneIndex) return items;
-
-                string category = categories[index];
-                List<ChoiceItem> group = items
-                    .Where(x => String.Equals(x.Category, category, StringComparison.OrdinalIgnoreCase))
-                    .ToList();
-
-                List<ChoiceItem> edited = String.Equals(category, "browsers", StringComparison.OrdinalIgnoreCase)
-                    ? ReadBrowserPackageChoices(
-                        PackageCategoryLabel(category),
-                        group,
-                        manifest,
-                        scope,
-                        browserOptions)
-                    : ReadMultiChoice(PackageCategoryLabel(category), group);
-                if (edited == null) continue;
-            }
+                var group=items.Where(x=>String.Equals(x.Category??"other",category,StringComparison.OrdinalIgnoreCase)).ToList();
+                return PackageCategoryLabel(category)+"  ["+group.Count(x=>x.Selected)+"/"+group.Count+"]";
+            }).ToList();
+            labels.Add("Done  ["+items.Count(x=>x.Selected)+"/"+items.Count+" selected]");
+            int selected=ReadSingleChoice(title,labels,index);
+            if(selected<0)return null;
+            if(selected==categories.Count)return items;
+            index=selected;
+            string current=categories[index];
+            var groupItems=items.Where(x=>String.Equals(x.Category??"other",current,StringComparison.OrdinalIgnoreCase)).ToList();
+            if(String.Equals(current,"browsers",StringComparison.OrdinalIgnoreCase))
+                ReadBrowserPackageChoices(PackageCategoryLabel(current),groupItems,manifest,scope,browserOptions);
+            else ReadMultiChoice(PackageCategoryLabel(current),groupItems);
         }
     }
 
@@ -17764,41 +20192,9 @@ class WgdotHidden
         string scope,
         Dictionary<string, List<string>> browserOptions)
     {
-        if (items == null || items.Count == 0) return items;
-        int index = 0;
-
-        while (true)
-        {
-            WriteTitle(title);
-
-            for (int i = 0; i < items.Count; i++)
-            {
-                string mark = items[i].Selected ? "[x]" : "[ ]";
-                if (i == index) Console.ForegroundColor = ConsoleColor.Cyan;
-                Console.WriteLine(
-                    (i == index ? "> " : "  ") +
-                    mark + " " + items[i].Label +
-                    BrowserOptionSummary(manifest, items[i].Id, browserOptions));
-                Console.ResetColor();
-            }
-
-            Console.WriteLine();
-            Console.ForegroundColor = ConsoleColor.DarkGray;
-            Console.WriteLine("Up/Down: move   Space: toggle   E: extensions/options");
-            Console.WriteLine("Enter: accept   Q/Esc: back");
-            Console.ResetColor();
-
-            ConsoleKey key = Console.ReadKey(true).Key;
-            if (key == ConsoleKey.UpArrow) index = (index - 1 + items.Count) % items.Count;
-            else if (key == ConsoleKey.DownArrow) index = (index + 1) % items.Count;
-            else if (key == ConsoleKey.Home) index = 0;
-            else if (key == ConsoleKey.End) index = items.Count - 1;
-            else if (key == ConsoleKey.Spacebar) items[index].Selected = !items[index].Selected;
-            else if (IsBrowserOptionsKey(key))
-                EditBrowserOptions(manifest, scope, items[index].Id, browserOptions);
-            else if (key == ConsoleKey.Enter) return items;
-            else if (IsBackKey(key)) return null;
-        }
+        return ReadChecklist(title,null,items,false,
+            item=>BrowserOptionSummary(manifest,item.Id,browserOptions),
+            index=>EditBrowserOptions(manifest,scope,items[index].Id,browserOptions));
     }
 
     static void EditBrowserOptions(
@@ -17871,57 +20267,7 @@ class WgdotHidden
         string notice,
         List<ChoiceItem> items)
     {
-        if (items == null || items.Count == 0) return items;
-        int index = 0;
-        const int pageSize = 18;
-
-        while (true)
-        {
-            WriteTitle(title);
-
-            if (!String.IsNullOrWhiteSpace(notice))
-            {
-                Console.ForegroundColor = ConsoleColor.DarkGray;
-                Console.WriteLine(notice);
-                Console.ResetColor();
-                Console.WriteLine();
-            }
-
-            int start = 0;
-            if (items.Count > pageSize)
-            {
-                start = index - pageSize / 2;
-                if (start < 0) start = 0;
-                int maxStart = items.Count - pageSize;
-                if (start > maxStart) start = maxStart;
-            }
-            int end = Math.Min(items.Count, start + pageSize);
-
-            for (int i = start; i < end; i++)
-            {
-                string mark = items[i].Selected ? "[x]" : "[ ]";
-                if (i == index) Console.ForegroundColor = ConsoleColor.Cyan;
-                Console.WriteLine((i == index ? "> " : "  ") + mark + " " + items[i].Label);
-                Console.ResetColor();
-            }
-
-            Console.WriteLine();
-            Console.ForegroundColor = ConsoleColor.DarkGray;
-            Console.WriteLine("Up/Down: move   Space: toggle");
-            Console.WriteLine("Enter: accept   Q/Esc: back");
-            Console.ResetColor();
-
-            ConsoleKey key = Console.ReadKey(true).Key;
-            if (key == ConsoleKey.UpArrow) index = (index - 1 + items.Count) % items.Count;
-            else if (key == ConsoleKey.DownArrow) index = (index + 1) % items.Count;
-            else if (key == ConsoleKey.PageUp) index = Math.Max(0, index - pageSize);
-            else if (key == ConsoleKey.PageDown) index = Math.Min(items.Count - 1, index + pageSize);
-            else if (key == ConsoleKey.Home) index = 0;
-            else if (key == ConsoleKey.End) index = items.Count - 1;
-            else if (key == ConsoleKey.Spacebar) items[index].Selected = !items[index].Selected;
-            else if (key == ConsoleKey.Enter) return items;
-            else if (IsBackKey(key)) return null;
-        }
+        return ReadChecklist(title,notice,items,false,null,null);
     }
 
     static void ShowBrowserNotice(string browserName, string notice)
@@ -17942,58 +20288,8 @@ class WgdotHidden
 
     static List<ChoiceItem> ReadMultiChoice(string title, List<ChoiceItem> items)
     {
-        if (items == null || items.Count == 0) return items;
-        int index = 0;
-        const int pageSize = 18;
-
-        while (true)
-        {
-            WriteTitle(title);
-
-            int start = 0;
-            if (items.Count > pageSize)
-            {
-                start = index - pageSize / 2;
-                if (start < 0) start = 0;
-                int maxStart = items.Count - pageSize;
-                if (start > maxStart) start = maxStart;
-            }
-            int end = Math.Min(items.Count, start + pageSize);
-
-            for (int i = start; i < end; i++)
-            {
-                string mark = items[i].Selected ? "[x]" : "[ ]";
-                if (i == index) Console.ForegroundColor = ConsoleColor.Cyan;
-                Console.WriteLine((i == index ? "> " : "  ") + mark + " " + items[i].Label);
-                Console.ResetColor();
-            }
-
-            int selectedCount = items.Count(x => x.Selected);
-            Console.WriteLine();
-            Console.ForegroundColor = ConsoleColor.DarkGray;
-            if (items.Count > pageSize)
-                Console.WriteLine("Showing " + (start + 1) + "-" + end + " of " + items.Count + "   Selected: " + selectedCount);
-            else
-                Console.WriteLine("Selected: " + selectedCount);
-            Console.WriteLine("Up/Down: move   PgUp/PgDn: page   Space: toggle   A: all   N: none");
-            Console.WriteLine("Enter: accept   Q/Esc: back");
-            Console.ResetColor();
-
-            ConsoleKey key = Console.ReadKey(true).Key;
-            if (key == ConsoleKey.UpArrow) index = (index - 1 + items.Count) % items.Count;
-            else if (key == ConsoleKey.DownArrow) index = (index + 1) % items.Count;
-            else if (key == ConsoleKey.PageUp) index = Math.Max(0, index - pageSize);
-            else if (key == ConsoleKey.PageDown) index = Math.Min(items.Count - 1, index + pageSize);
-            else if (key == ConsoleKey.Home) index = 0;
-            else if (key == ConsoleKey.End) index = items.Count - 1;
-            else if (key == ConsoleKey.Spacebar) items[index].Selected = !items[index].Selected;
-            else if (key == ConsoleKey.A) foreach (ChoiceItem item in items) item.Selected = true;
-            else if (key == ConsoleKey.N) foreach (ChoiceItem item in items) item.Selected = false;
-            else if (key == ConsoleKey.Enter) return items;
-            else if (IsBackKey(key)) return null;
-        }
+        return ReadChecklist(title,null,items,true,null,null);
     }
-
 
     static void ApplyBrowserConfiguration(
         Dictionary<string, object> manifest,
@@ -19239,7 +21535,7 @@ class WgdotHidden
         string fileName,
         string arguments,
         string workingDirectory,
-        int timeoutMs)
+        int timeoutMs, UpdateProvider privateGit = null)
     {
         var psi = new ProcessStartInfo();
         psi.FileName = fileName;
@@ -19250,6 +21546,18 @@ class WgdotHidden
         psi.CreateNoWindow = true;
         if (!String.IsNullOrWhiteSpace(workingDirectory)) psi.WorkingDirectory = workingDirectory;
 
+        if(privateGit!=null)
+        {
+            foreach(string key in psi.EnvironmentVariables.Keys.Cast<string>().ToArray())
+                if(key.StartsWith("GIT_TRACE",StringComparison.OrdinalIgnoreCase)||key.StartsWith("GIT_CONFIG",StringComparison.OrdinalIgnoreCase)||key=="GIT_CURL_VERBOSE"||key=="GIT_SSL_NO_VERIFY"||key=="GIT_ASKPASS")psi.EnvironmentVariables.Remove(key);
+            psi.EnvironmentVariables["GIT_TERMINAL_PROMPT"]="0";
+            psi.EnvironmentVariables["GIT_CONFIG_COUNT"]="4";
+            psi.EnvironmentVariables["GIT_CONFIG_KEY_0"]="http."+privateGit.Origin+"/.extraheader";
+            psi.EnvironmentVariables["GIT_CONFIG_VALUE_0"]="Authorization: Basic "+Convert.ToBase64String(Encoding.UTF8.GetBytes(privateGit.Username+":"+privateGit.Token));
+            psi.EnvironmentVariables["GIT_CONFIG_KEY_1"]="http.followRedirects";psi.EnvironmentVariables["GIT_CONFIG_VALUE_1"]="false";
+            psi.EnvironmentVariables["GIT_CONFIG_KEY_2"]="http.sslVerify";psi.EnvironmentVariables["GIT_CONFIG_VALUE_2"]="true";
+            psi.EnvironmentVariables["GIT_CONFIG_KEY_3"]="credential.helper";psi.EnvironmentVariables["GIT_CONFIG_VALUE_3"]="";
+        }
         var stdout = new StringBuilder();
         var stderr = new StringBuilder();
         object stdoutLock = new object();
@@ -19443,6 +21751,7 @@ class WgdotHidden
 
     static int SelfTest()
     {
+        SelectorSelfTest();
         string temp = Path.Combine(Path.GetTempPath(), "wgdot-native-test-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(temp);
 
@@ -19524,6 +21833,7 @@ class WgdotHidden
                     StringComparison.OrdinalIgnoreCase)))
                 throw new Exception("Registry snapshot discard self-test failed.");
 
+            AiSelfTest(temp);
             Console.WriteLine("WGDot native runtime self-test passed.");
             return 0;
         }

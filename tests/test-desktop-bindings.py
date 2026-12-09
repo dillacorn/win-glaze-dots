@@ -15,6 +15,7 @@ APPROVED_WGDOT_RUNTIME = (
     "wgdotw.exe eartrumpet-mixer-toggle",
     "wgdotw.exe power-menu",
     "wgdotw.exe btop-toggle",
+    "wgdotw.exe ai-window-toggle",
     "wgdot.exe launcher",
 )
 
@@ -178,6 +179,16 @@ for name in ("config.yaml", "custom_work_config.yaml"):
         )
         for chord in required:
             assert commands_by_key.get(chord) == qalc_command, (name, mode_name, chord)
+    for mode_name, bindings in [("global", config["keybindings"]), ("noalt", modes["noalt"])]:
+        ai_bindings = [binding for binding in bindings if any("wgdotw.exe ai-window-toggle" in c for c in binding["commands"])]
+        assert len(ai_bindings) == 1, (name, mode_name, "exactly one OpenCode toggle binding")
+        assert set(ai_bindings[0]["bindings"]) == {"lwin+o", "rwin+o"}, (name, mode_name, "Super+O")
+        for chord in ("lwin+o", "rwin+o"):
+            assert sum(chord in b["bindings"] for b in bindings) == 1, (name, mode_name, chord, "binding conflict")
+    assert any("set-floating --centered" in rule["commands"] and any(
+        m.get("window_title", {}).get("equals") == "WGDot OpenCode"
+        and "WindowsTerminal" in m.get("window_process", {}).get("regex", "")
+        for m in rule["match"]) for rule in config["window_rules"]), (name, "OpenCode must float by exact terminal title")
     assert "speedcrunch" not in glaze_text.lower(), (name, "retired calculator reference")
     assert any(
         "set-floating --centered" in rule["commands"]

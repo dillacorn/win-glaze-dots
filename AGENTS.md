@@ -14,16 +14,17 @@ If this file conflicts with the current implementation, verify the implementatio
 
 ## Merge and release authorization
 
-Apply the user's authorization to the requested operation and work, without introducing unnecessary repeat approvals.
+Apply the user's authorization to the exact requested operation and destination.
 
-- **Implementation is not publication.** A request to investigate, fix, revise, implement, or test permits that scoped work and appropriate feature branches/pull requests; it does not by itself authorize merging to the default branch, creating a tag, or publishing a release.
-- **Act on explicit delivery instructions.** "Merge", "push/apply directly to main", and "publish/release" authorize their respective operations for the specified change. "Merge and release" authorizes both; an explicit request to make a release also authorizes the necessary merge of that release's scoped changes unless the user sets a different destination or restriction. Do not add separate approval gates for already-authorized steps.
-- **Authorization survives revisions.** An approved merge/release remains authorized while the same work is being prepared or corrected. If the user interrupts that release to request a small bug fix, "working", "looks good", "good to go", "continue", or equivalent confirmation can resume the *existing, pending* authorization when that intent is clear. Do not demand a repeated release request.
-- **Honor pauses and cancellations.** "Wait", "hold off", or similar pauses publication until the user signals resumption; cancellation or an explicit "do not release" withdraws that permission. If the requested release's scope, target, or version changes materially, seek fresh authorization before publication.
-- **Authorization is single-use, not a standing mandate.** Once the authorized merge or release is completed, its approval is consumed. A follow-up correction after publication requires new approval to merge or publish, even if it relates to the same feature. Generic praise such as "perfect" or "that works" does not authorize a *new* merge or release.
-- **Testing is not a mandatory user checkpoint.** The user may authorize a merge/release without manual runtime testing. Perform available automated checks when practical, distinguish CI/static checks from actual runtime testing, and disclose any important unverified behavior. Do not block solely for missing user testing when the user explicitly chooses to proceed; disclose substantive test failures rather than silently treating them as success.
-- **Publishing workflows are publication actions.** Do not create or trigger a one-use release bridge, automatic publisher, tag, GitHub Release, or other distribution publication without an active authorization for that particular publication. Drafting notes, choosing a candidate version, and preparing a normal feature PR do not by themselves require release approval.
-- **When no delivery approval exists, stop before delivery.** Leave implementation on the requested branch or a normal review branch/PR and report what is awaiting authorization. Preserve existing repository-specific validation, tagging, security, and release-note requirements when proceeding with an authorized operation.
+**Final approval checkpoint:** Finish scoped fixes and validation on the testing branch, verify live release readiness, identify the exact version, target commit, destination and unresolved runtime risks, and obtain explicit final approval before merging for publication or creating/enabling a release publisher. An explicit version-specific delivery instruction given after those facts are presented is sufficient; do not ask twice. A general request to release when ready, CI success, or generic approval of a fix is not final publication approval.
+
+- **Implementation is not publication.** A request to investigate, fix, implement, revise or test authorizes scoped development, not a merge, tag or release. An explicit direct-main request authorizes only that change on the named instance.
+- **Version terminology:** A requested "minor release" without a specific version means increment the patch component, matching Awtarchy. Do not increment or substitute a named version without approval.
+- **Separate destinations:** Private Gitea publication and public GitHub publication require separate exact-version approval. A private review release does not authorize either main merge or public release.
+- **Changed candidate:** If the version, target commit, destination, scope or approved deferrals change after approval, present the revised candidate for renewed approval. Honor pauses and cancellations.
+- **Single-use authorization:** Once delivery is complete, its approval is consumed. A later correction requires new delivery approval.
+- **Testing:** Report automated and interactive validation separately. A deliberately authorized private review release can have pending manual runtime tests. Do not claim unverified behavior works.
+- **Publication actions:** Tags, release writes, and enabling/triggering automatic publishers all require active authorization. Prepare notes and review branches without publishing.
 
 ## Project identity
 
@@ -91,7 +92,7 @@ Managed source files
 Validation
     |
     +--> tests/test-wgdot.ps1
-    +--> .github/workflows/validate-wgdot.yml
+    +--> private Forgejo .forgejo/workflows/validate-wgdot.yml
 ```
 
 ## Desktop runtime independence
@@ -144,7 +145,7 @@ Normal users update managed configuration from published stable releases with se
 
 A stable source must:
 
-- be a published GitHub Release;
+- be a published GitHub Release by default, or a published Gitea release when the user has explicitly selected the configured private source;
 - not be a draft;
 - not be a prerelease for normal stable mode;
 - have a semantic version tag;
@@ -157,20 +158,30 @@ Do not treat pre-WGDot releases as WGDot-compatible merely because they are publ
 
 Do not use post-release release-note entries as a delivery mechanism. WGDot stable update/reset/review resolves managed dots from immutable published release tags; editing an existing release body does not change the files users receive. If a merged change affects managed dots/configuration and should reach normal users, publish a new semantic stable release after the change is tested and approved. Runtime-only fixes may still self-refresh from `main` where the current architecture explicitly supports that separate lifecycle, but they must not be presented as a "post-release patch" to the previous managed-config release.
 
+### Private development and public distribution
+
+Use private branches for ordinary testing. A private prerelease is a review candidate, not a normal stable update. When the maintainer explicitly requests an installable private stable-format test release, it may target a validated feature commit without merging either main branch. Clearly label the review purpose and unverified behavior. Keep public stable tags immutable. A private-only testing tag/release may be replaced at the same version only with explicit version-specific authorization, after confirming the tag has never been published on GitHub; otherwise preserve it and propose a new version. Never recreate a tag merely to change notes or resolve a cross-host conflict. If the same stable version is approved for GitHub later, its tag must resolve to the identical approved private commit. Do not publish a different commit under an already published public version.
+
+### Mandatory release-readiness gate
+
+Immediately before every new release/tag or replacement, query the live publication repository for all open issues and pull requests, including drafts. Stable publication is blocked by unresolved issues or open PRs on that target, except explicitly approved exact-version issue deferrals; there are no inherited Awtarchy issue-number exemptions. A private-only review release uses the private repository's inventory and must disclose outstanding public/runtime work relevant to the candidate. Public publication additionally requires the full public issue/PR gate and exact approved main-branch validation. Verify the exact candidate CI, manifest compatibility, intended tag/ref, and release metadata. API failure, incomplete pagination or ambiguous target identity stops publication. Never close unfinished work to clear the gate.
+
 ### Stable release notes
 
 Inspect the latest published stable release for release-specific context, but do not blindly copy its structure or repeat setup instructions that already belong in the canonical guides. `INSTALL.md` and `UPDATE.md` are the canonical user instructions for installation and maintenance; release notes should link to them instead of duplicating them.
 
 A normal WGDot stable release body must include:
 
-- the release title and a short overview of the release;
-- an **Install and update** section near the top linking to the canonical `main` versions of `INSTALL.md` and `UPDATE.md`;
+- an H1 matching the actual release title, beginning with `# WGDot vX.Y.Z`, and a short overview of the release;
+- an **Install and update** section near the top linking to the canonical `main` versions of `INSTALL.md` and `UPDATE.md` for public releases; private feature-branch review releases link to the exact release's guides when main does not contain the new instructions;
 - the **Install** link before the **Update** link;
 - concise feature/change bullets appropriate to the release;
-- validation claims only when grounded in tests, CI, or runtime checks that actually passed for the release target;
+- a **Validation** section grounded in tests, CI, or runtime checks that actually passed for the release target, with consequential unverified behavior disclosed;
 - no **Post-release updates** section or placeholder.
 
-Release notes should remain proportionate to the release. Keep routine patch/minor releases concise and user-facing. Debugging chronology, temporary implementation details, and internal test-by-test narration belong in issues, PRs, or commit history instead.
+Published GitHub and Gitea Release bodies are authoritative; do not maintain per-version release-note files in the repository. Write in plain, concise, user-facing English. **Compare the final candidate against the previous publicly published stable release on both hosts.** Describe net user-visible changes, not changes relative to an intermediate private build. Features introduced during the current cycle are new even if revised before publication. Do not list internal regressions fixed during development, private release replacements, failed CI runs, reverted work, or development chronology. Do not describe a feature as fixed or improved unless users of the previous public release could have experienced the old behavior. Keep the final feature description unified.
+
+Before writing or editing release notes, retrieve the previous public stable release body and verify its exact tag/commit, inspect the release-to-release diff, and validate the proposed H1/title, section order, canonical guide links (Install before Update), meaningful overview, Validation, and absence of Post-release updates. Use the permanent release-note validator when available; until one is added, explicitly check each structural requirement against the actual proposed and re-read published bodies. Automated publishers must enforce these checks and the live readiness gate before their write. Do not claim mechanical validation where only manual checks were performed.
 
 Installation and update procedures belong in `INSTALL.md` and `UPDATE.md`. Repeat procedural detail in release notes only when that release itself changes the procedure and users need migration-specific instructions.
 
@@ -181,7 +192,7 @@ A GitHub release, Git tag, branch, release body, and repository documentation ar
 - edit only the requested release artifact;
 - do not move, recreate, or delete a tag merely to change release notes;
 - do not substitute `README.md`, `INSTALL.md`, `UPDATE.md`, another branch, or another release for the requested release body;
-- do not increment the version unless explicitly requested;
+- do not increment or replace the version without exact-version approval;
 - after a write, re-read the complete published release body and verify the release name, draft/prerelease state, target commit, and tag SHA are unchanged unless the task explicitly changes them.
 
 ### Editing or creating releases when the connected GitHub tool lacks release-write actions
@@ -528,6 +539,16 @@ Before Git writes, verify the repository, branch/ref, remote state, and requeste
 - Preserve unrelated repository changes.
 - After a write, re-read or otherwise verify the exact target.
 
+## Optional private update source
+
+GitHub is the default. Explicit private source configuration verifies the HTTPS origin and repository identity; use a dedicated read-only token entered at the hidden prompt and stored with Windows CurrentUser DPAPI. Source selection is local state, not a managed dotfile. Forgejo-compatible API and Git transport must stay on the selected origin, with separate caches and no cross-provider fallback. Stable Forgejo-compatible runtime and managed dots follow the exact published release commit (not private main); this supports maintainer-authorized private test releases on a feature branch without touching main or GitHub. Explicit Git testing retains branch-ancestry verification; source selection is blocked while Git testing or runtime synchronization is active. Do not downgrade an opted-in source-aware runtime to code predating the source selector. Preserve GitHub's existing normal main-runtime/stable-release model. Authenticate private transport tests only using the scoped private Windows runner's temporary read token; never persist or print that token. The forgejo CLI spelling aliases the legacy gitea provider identifier so existing release state remains readable. A new origin requires newly configured credentials. Do not hard-code private origins in portable tests. A private publication must not imply public publication.
+
+## Optional AI Management
+
+The Normal and Work profiles bind Super+O globally and in noalt to the narrowly scoped windowless `wgdotw.exe ai-window-toggle`. Windows Terminal owns the TUI, GlazeWM owns the centered floating rule, and the helper only identifies the dedicated exact-title WindowsTerminal window and minimizes/restores it (no window termination, global hook, or resident worker). When the client is absent the binding is inert. Private local checkout testing can explicitly pin a clean, revision-verified checkout without GitHub refresh; stable apply clears that pin. Use `tests/test-ai-management.ps1` for private native validation; never use the public GitHub bootstrap to fetch a private-only branch. Use the maintainer-authorized repository-scoped Windows runner and private Forgejo workflow for exact-revision automated validation; do not trigger public GitHub workflows for private development or broaden the runner's scope. All native terminal choice screens use the shared selector renderer and key state machine. Keep headings non-selectable, adapt pagination to rendered rows and terminal dimensions, retain full notices and selected-label details, and remember only fixed action menus (never transient confirmations or changing inventories). Single-select number + Enter selects the action; checklist number + Enter focuses a row, Space toggles, and a separate Enter accepts. Preserve existing A/N bulk controls and E browser-option entry only where supported, in-place nested edits, explicit installer quit confirmation, and all existing operations/default-off AI behavior. The native self-test exercises selector input, layout, and fixture-based OpenCode launch/return-to-menu ordering without a desktop; interactive Windows validation remains separate.
+
+AI software is explicit, non-elevated maintenance only; keep it out of ordinary package reconciliation. Preserve independent installations, user configurations, sessions and model data. Use OpenCode v2 native TUI, exact WinGet package identity or checksum-verified official archives, and never bypass workplace policy. See docs/AI_MANAGEMENT.md for the private development candidate and validation gaps.
+
 ## Validation strategy
 
 Static validation does not prove Windows runtime behavior.
@@ -541,7 +562,7 @@ wgdot\bootstrap.cmd
 %LOCALAPPDATA%\wgdot\bin\wgdot.exe self-test
 ```
 
-The GitHub Actions native-bootstrap job is the authoritative automated Windows compile/install test and also runs the isolated native maintenance self-test.
+The private Forgejo native-windows job is the authoritative automated native compile, isolated bootstrap contract and maintenance self-test. The disposable Linux job validates configuration and desktop bindings. Keep private runner identifiers and workflows out of public source exports. Do not report deferred interactive tests as passed.
 
 Also inspect the final diff and require CI success on the feature branch/PR.
 

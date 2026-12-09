@@ -28,6 +28,10 @@ The installer opens WGDot on first run. Later, run `wgdot` with no arguments for
 
 WGDot's native runtime can refresh independently from `main`, while normal managed configuration operations use published stable releases.
 
+## Optional AI Management
+
+Run `wgdot ai` to manage OpenCode, Ollama, providers, models and integrations. AI software and model downloads are opt-in. Both GlazeWM profiles use Super+O to open or toggle a dedicated Windows Terminal running OpenCode; quitting OpenCode returns to AI Management. See [AI Management](docs/AI_MANAGEMENT.md) for setup and commands.
+
 ## Additional manual/reference guides (some optional)
 - ### [**windows_settings**](https://github.com/dillacorn/win-glaze-dots/blob/main/windows_settings.md)
 - ### [**fix blurry fonts**](https://www.youtube.com/watch?v=YRqoVG-ApSI)

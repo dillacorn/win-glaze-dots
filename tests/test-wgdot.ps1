@@ -55,6 +55,12 @@ $env:WGDOT_TEST_MODE = "1"
 
 $manifestText = Get-Content -LiteralPath $manifestPath -Raw
 $manifest = $manifestText | ConvertFrom-Json
+Assert-Equal $false ([bool]$manifest.aiManagement.defaultNormal) "AI is optional for Normal"
+Assert-Equal $false ([bool]$manifest.aiManagement.defaultWork) "AI is optional for Work"
+Assert-Equal $false ([bool]$manifest.aiManagement.reconcile) "AI stays outside software reconciliation"
+Assert-Equal "Anomaly.OpenCode" ([string]$manifest.aiManagement.openCodeWinGetId) "exact OpenCode v2 package identity"
+Assert-Equal 2 ([int]$manifest.aiManagement.openCodeMajor) "OpenCode major-version policy"
+Assert-True (-not (@($manifest.packages | Where-Object { $_.id -match '^(Anomaly\.OpenCode|SST\.opencode|Ollama\.)' }).Count)) "AI packages not in normal software catalog"
 Assert-Equal 1 ([int]$manifest.schemaVersion) "manifest schema"
 Assert-Equal "dillacorn/win-glaze-dots" ([string]$manifest.runtime.repository) "repository identity"
 
@@ -1233,7 +1239,9 @@ Assert-True ($rawAccelWriterBlock -match 'Q\(settings\)') "RawAccel login writer
 $rawAccelStartupCloseBlock = [regex]::Match($nativeSourceText, '(?ms)static void CompleteRawAccelGuiStartupAndClose\(.*?^    }').Value
 Assert-True ($rawAccelStartupCloseBlock -match 'PostMessage\(window, WmClose') "RawAccel login GUI fallback closes its window normally after initialization"
 Assert-True ($rawAccelStartupCloseBlock -match 'process\.WaitForExit\(5000\)') "RawAccel login GUI fallback verifies the process exits"
-Assert-True ($nativeSourceText -notmatch 'ShowWindowAsync|SwShowMinNoActive|MinimizeRawAccelStartupWindow') "RawAccel login startup no longer leaves a minimized resident GUI"
+$rawAccelLoginCode = $rawAccelStartupBlock + $rawAccelProcessStartBlock + $rawAccelDefaultProcessStartBlock + $rawAccelWriterBlock + $rawAccelStartupCloseBlock
+Assert-True ($rawAccelLoginCode -notmatch 'ShowWindowAsync|SwShowMinNoActive|MinimizeRawAccelStartupWindow') "RawAccel login startup no longer leaves a minimized resident GUI"
+Assert-True ($nativeSourceText -notmatch 'SwShowMinNoActive|MinimizeRawAccelStartupWindow') "retired RawAccel resident-startup helpers remain absent"
 Assert-True ($nativeSourceText -notmatch 'return "explorer\.exe shell:AppsFolder\\\\40459File-New-Project\.EarTrumpet') "EarTrumpet startup no longer uses the Explorer/Documents-prone AppsFolder command"
 Assert-True ($nativeSourceText -match 'Q\(HiddenLauncherPath\(\)\) \+ " eartrumpet-startup"') "EarTrumpet startup uses the windowless Start Menu launcher helper"
 Assert-True ($nativeSourceText -match 'if \(command == "eartrumpet-startup"\) return EarTrumpetStartup\(\);') "EarTrumpet login startup has an explicit native command"

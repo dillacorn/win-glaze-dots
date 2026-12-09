@@ -5,6 +5,14 @@
     "stableTagPattern": "^v\\d+\\.\\d+\\.\\d+$",
     "repository": "dillacorn/win-glaze-dots"
   },
+  "aiManagement": {
+    "defaultNormal": false,
+    "defaultWork": false,
+    "openCodeWinGetId": "Anomaly.OpenCode",
+    "openCodeMajor": 2,
+    "installMode": "explicit-user-owned-verified-portable",
+    "reconcile": false
+  },
   "profiles": {
     "normal": {
       "label": "Normal / personal PC",
