@@ -14,8 +14,8 @@ Paste the complete block into PowerShell. It is one script block so a source/dow
 & {
 $ErrorActionPreference = "Stop"
 $repoName = "dillacorn/win-glaze-dots"
-$releaseTag = "v4.8.8"
-$releaseRevision = "5a81784c4ce6bdfe727d337539a1b74953fbc650"
+$releaseTag = "v5.0.0"
+$releaseRevision = "f1899e546b4d4c2e75b680d81b5f5da818bd9cf1"
 $scope = "work"              # work or normal
 $glazeProfile = "work"       # work or normal
 $selectedComponents = @(
@@ -451,8 +451,8 @@ This example uses the profile defaults stored in the release manifest. It verifi
 & {
 $ErrorActionPreference = "Stop"
 $repoName = "dillacorn/win-glaze-dots"
-$releaseTag = "v4.8.8"
-$releaseRevision = "5a81784c4ce6bdfe727d337539a1b74953fbc650"
+$releaseTag = "v5.0.0"
+$releaseRevision = "f1899e546b4d4c2e75b680d81b5f5da818bd9cf1"
 $manifestUri = "https://raw.githubusercontent.com/$repoName/$releaseRevision/wgdot/manifest.json"
 
 if (-not (Get-Command winget.exe -ErrorAction SilentlyContinue)) {
