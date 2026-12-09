@@ -564,7 +564,7 @@ wgdot\bootstrap.cmd
 
 The private Forgejo native-windows job is the authoritative automated native compile, isolated bootstrap contract and maintenance self-test. The disposable Linux job validates configuration and desktop bindings. Keep private runner identifiers and workflows out of public source exports. Do not report deferred interactive tests as passed.
 
-Also inspect the final diff and require CI success on the feature branch/PR.
+Also inspect the final diff and require successful Linux configuration and native Windows CI on the exact final feature-branch revision for code, configuration, test, CI, agent-policy, mixed or uncertain changes. Fast-forward only when reusing evidence; verify main equals the tested SHA. Do not repeat CI solely because the ref changed. Main push CI is disabled to avoid duplicate validation: manually validate any direct-main change or main revision without matching approved candidate evidence before publication. Regular root README.md-only prose changes may reuse a successful full baseline when the entire tree delta is limited to that file, both file modes are regular, and local links and documentation accuracy are checked. All release candidates require full exact-revision CI and existing release approval/readiness checks. Do not bypass tests or treat automated validation as interactive Windows testing.
 
 CI must validate at minimum:
 
@@ -590,6 +590,7 @@ Documentation must match the current implementation.
 - Keep manual PowerShell instructions aligned with the same manifest and safety rules used by automatic WGDot behavior.
 - The paste-only restricted-network manual workflow must not require `api.github.com`, `github.com` archive/clone access, or execution of downloaded scripts. Pin its documented stable tag to the exact immutable release commit and update that tag/SHA pair whenever a new stable release becomes the supported manual source.
 - Prefer updating stale existing setup docs over creating redundant competing guides.
+- Keep user-facing README, menus, help, alerts and release notes concise; link canonical guides by exact filename.
 
 ## Maintaining this file
 
