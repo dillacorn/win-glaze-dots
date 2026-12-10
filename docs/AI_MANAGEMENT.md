@@ -4,6 +4,18 @@ WGDot manages optional native Windows AI components. OpenCode v2 provides the co
 
 Open **AI Management** in `wgdot`, or run `wgdot ai`. All native terminal selectors share numbered actions, Up/Down wrapping, PgUp/PgDn, Home/End, Enter, and Q/B/Esc to return. Group headings are display-only; pagination accounts for terminal size, and full selected labels and notices remain visible. Fixed action menus remember their last real action while the process runs; transient choices keep explicit defaults. Checklists use number + Enter to focus, Space to toggle, and a separate Enter to accept; existing bulk A/N and browser E controls remain available where applicable. AI is independent of the ordinary software catalog and stable dot updates.
 
+## Evidence-first personality
+
+WGDot uses the public MIT-licensed [LLM-personality README](https://github.com/dillacorn/LLM-personality/blob/main/README.md) as the same canonical source as Awtarchy. The exact instruction block is fetched over bounded HTTPS and validated against its advertised character count before being written to native OpenCode's global `AGENTS.md` (path resolved by the client). Normal `wgdot update` detects installed OpenCode and refreshes unchanged managed instructions after an approved apply. Managed OpenCode installs and updates also refresh them. Existing user-managed files and opt-outs are preserved; independent installations are only refreshed if the personality was explicitly enabled. No new connection or credentials are needed. If the upstream is offline or invalid, the last installed instructions remain; first-time offline installs skip the personality. Launching OpenCode does not fetch anything. Instructions supplement repository guidance and do not enforce tool permissions.
+
+In AI Management > Preferences, toggle **Evidence-first personality** or choose **Update personality** to refresh without updating WGDot. Restart OpenCode or start a new session after updating.
+
+```text
+wgdot ai personality status
+wgdot ai personality toggle
+wgdot ai personality update
+```
+
 ## Setup and commands
 
 Use Guided setup for OpenCode only, local Ollama, remote Ollama, or native cloud-provider authentication. Each package operation, provider change, model download and service start is explicit. Local inference consumes memory and disk; remote/cloud providers may receive prompts and project data and may require accounts or incur charges. Obtain software and data approval on managed machines. WGDot does not collect credentials or bypass policy.

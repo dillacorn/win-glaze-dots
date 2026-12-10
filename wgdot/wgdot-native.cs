@@ -2212,7 +2212,11 @@ internal static class WgdotNative
                 rocm=AiConfirm("Include official AMD ROCm libraries? Larger download; use only with a supported driver");
             if (previous != null && new Version(version).CompareTo(new Version(GetString(previous, "version"))) <= 0 &&
                 !(rocm && !GetBool(previous,"rocm") && version==GetString(previous,"version")))
-            { Console.WriteLine("No newer supported official release."); return 0; }
+            {
+                Console.WriteLine("No newer supported official release.");
+                if(id=="opencode")AiDefaultPersonality(AiOpenCode());
+                return 0;
+            }
             string assetName = id == "opencode" ?
                 (arch == "x64" ? "opencode-windows-x64-baseline.zip" : "opencode-windows-arm64.zip") :
                 "ollama-windows-amd64.zip";
@@ -2318,6 +2322,7 @@ internal static class WgdotNative
                 if (id == "opencode")
                 {
                     AiDefaultTheme(AiOpenCode());
+                    AiDefaultPersonality(AiOpenCode());
                     AiShortcut();
                 }
                 AiRegisterNativePath(id);
@@ -2359,6 +2364,200 @@ internal static class WgdotNative
             });
         }
         catch (Exception ex) { Console.WriteLine("Theme not changed: " + ex.Message + ". Use native /themes."); }
+    }
+
+    // The canonical personality is an optional maintenance download, never a
+    // launch dependency. Exact installed bytes distinguish managed from user edits.
+    const string AiPersonalityUrl = "https://raw.githubusercontent.com/dillacorn/LLM-personality/main/README.md";
+    const int AiPersonalityLimit = 65536;
+    static readonly UTF8Encoding AiPersonalityUtf8 = new UTF8Encoding(false, true);
+
+    static byte[] AiPersonalityParse(byte[] raw)
+    {
+        if(raw.Length > AiPersonalityLimit) throw new InvalidOperationException("Personality response too large.");
+        string text=AiPersonalityUtf8.GetString(raw).Replace("\r\n","\n");
+        if(text.Any(c=>c<32 && c!='\n' && c!='\t')) throw new InvalidOperationException("Unexpected control characters.");
+        var counts=Regex.Matches(text,@"^Character count: \*\*([0-9,]+)\*\*$",RegexOptions.Multiline);
+        string fence=new string((char)96,3);
+        var blocks=Regex.Matches(text,"^"+fence+"text\n(.*?)\n"+fence+"$",RegexOptions.Multiline|RegexOptions.Singleline);
+        if(!text.StartsWith("# LLM Personality\n",StringComparison.Ordinal)||counts.Count!=1||blocks.Count!=1)
+            throw new InvalidOperationException("Unrecognized LLM-personality README format.");
+        string prompt=blocks[0].Groups[1].Value;
+        if(!prompt.StartsWith("Purpose:\n",StringComparison.Ordinal)||!prompt.Contains("\nGuardrails:\n")||!prompt.Contains("\nCommunication:\n"))
+            throw new InvalidOperationException("Incomplete personality.");
+        int expected, length=prompt.Count(c=>!Char.IsLowSurrogate(c));
+        if(!Int32.TryParse(counts[0].Groups[1].Value.Replace(",",""),NumberStyles.None,CultureInfo.InvariantCulture,out expected)||
+           length<100||length>20000||length!=expected)
+            throw new InvalidOperationException("Personality character count mismatch.");
+        return AiPersonalityUtf8.GetBytes(prompt+"\n");
+    }
+
+    static byte[] AiPersonalityFetch()
+    {
+        var request=(HttpWebRequest)WebRequest.Create(AiPersonalityUrl);
+        request.Method="GET";request.Timeout=10000;request.ReadWriteTimeout=5000;
+        request.AllowAutoRedirect=false;request.UserAgent="WGDot-AI";
+        var watch=Stopwatch.StartNew();
+        using(var response=(HttpWebResponse)request.GetResponse())
+        {
+            if(response.StatusCode!=HttpStatusCode.OK||response.ContentLength>AiPersonalityLimit)
+                throw new InvalidOperationException("Unexpected upstream HTTP response.");
+            using(var stream=response.GetResponseStream())
+            using(var output=new MemoryStream())
+            {
+                byte[] buffer=new byte[4096];int count;
+                while((count=stream.Read(buffer,0,buffer.Length))>0)
+                {
+                    if(output.Length+count>AiPersonalityLimit||watch.ElapsedMilliseconds>12000)
+                        throw new InvalidOperationException("Personality download exceeded its limit.");
+                    output.Write(buffer,0,count);
+                }
+                return AiPersonalityParse(output.ToArray());
+            }
+        }
+    }
+
+    static byte[] AiPersonalityRead(string path)
+    {
+        AiNoReparse(path);
+        if(Directory.Exists(path)) throw new InvalidOperationException("Instruction path is a directory.");
+        if(!File.Exists(path)) return null;
+        using(var stream=new FileStream(path,FileMode.Open,FileAccess.Read,FileShare.Read))
+        {
+            if(stream.Length>AiPersonalityLimit) throw new InvalidOperationException("Instruction file too large.");
+            byte[] data=new byte[(int)stream.Length];int offset=0;
+            while(offset<data.Length)
+            {
+                int count=stream.Read(data,offset,data.Length-offset);
+                if(count==0)throw new IOException("Instruction file changed during read.");
+                offset+=count;
+            }
+            if(stream.ReadByte()!=-1)throw new IOException("Instruction file changed during read.");
+            return data;
+        }
+    }
+
+    static bool AiPersonalitySame(byte[] a,byte[] b)
+    {
+        return a==null?b==null:b!=null&&a.SequenceEqual(b);
+    }
+
+    static string AiPersonalityState(byte[] live,byte[] snapshot)
+    {
+        return live==null?"Disabled":snapshot!=null&&AiPersonalitySame(live,snapshot)?"Enabled":"User-managed";
+    }
+
+    static void AiPersonalityStore(string path,byte[] value,byte[] expected)
+    {
+        AiNoReparse(path);
+        Directory.CreateDirectory(Path.GetDirectoryName(path));
+        AiNoReparse(path);
+        string tmp=path+".wgdot-"+Guid.NewGuid().ToString("N");
+        try
+        {
+            using(var stream=new FileStream(tmp,FileMode.CreateNew,FileAccess.Write,FileShare.None))
+            {stream.Write(value,0,value.Length);stream.Flush(true);}
+            if(!AiPersonalitySame(AiPersonalityRead(path),expected))
+                throw new InvalidOperationException("Instructions changed during maintenance; preserved.");
+            if(expected==null)File.Move(tmp,path);
+            else File.Replace(tmp,path,null);
+        }
+        finally{SafeDeleteFile(tmp);}
+    }
+
+    static string AiPersonalityApply(string action,string dir,string marker,Func<byte[]> fetch)
+    {
+        string path=Path.Combine(dir,"AGENTS.md");
+        byte[] live=AiPersonalityRead(path),snapshot=AiPersonalityRead(marker);
+        string state=AiPersonalityState(live,snapshot);
+        if(action=="status")return state;
+        if(action=="default"&&(state=="User-managed"||(state=="Disabled"&&snapshot!=null)))return state;
+        if(action=="toggle")action=state=="Enabled"?"disable":state=="Disabled"?"enable":"protected";
+        if(state=="User-managed")throw new InvalidOperationException("Existing global instructions are user-managed and preserved.");
+        if(action=="disable"&&state=="Disabled"||action=="enable"&&state=="Enabled")return state;
+        if(action=="update"&&state!="Enabled")throw new InvalidOperationException("Enable the managed personality before updating.");
+        if(action!="default"&&action!="enable"&&action!="disable"&&action!="update")throw new ArgumentException("Unknown personality action.");
+        AiNoReparse(marker);
+        Directory.CreateDirectory(Path.GetDirectoryName(marker));
+        string lockPath=marker+".lock";AiNoReparse(lockPath);
+        using(var guard=new FileStream(lockPath,FileMode.OpenOrCreate,FileAccess.ReadWrite,FileShare.None))
+        {
+            if(!AiPersonalitySame(AiPersonalityRead(path),live)||!AiPersonalitySame(AiPersonalityRead(marker),snapshot))
+                throw new InvalidOperationException("Instructions changed during maintenance; preserved.");
+            if(action=="disable")
+            {
+                if(!AiPersonalitySame(AiPersonalityRead(path),snapshot))throw new InvalidOperationException("Instructions changed; preserved.");
+                File.Delete(path);
+                Console.WriteLine("Disabled evidence-first personality; opt-out retained.");
+                return "Disabled";
+            }
+            byte[] value;
+            try{value=fetch();}
+            catch(Exception ex)
+            {
+                if(action!="enable"||snapshot==null||snapshot.Length==0)
+                    throw new InvalidOperationException("Upstream unavailable or invalid; existing instructions retained.",ex);
+                value=snapshot;
+                Console.WriteLine("Upstream unavailable; using last installed personality.");
+            }
+            if(!AiPersonalitySame(AiPersonalityRead(path),live)||!AiPersonalitySame(AiPersonalityRead(marker),snapshot))
+                throw new InvalidOperationException("Instructions changed during download; preserved.");
+            if(AiPersonalitySame(value,live))
+            {
+                if(action=="update")Console.WriteLine("Personality is current.");
+                return "Enabled";
+            }
+            AiPersonalityStore(path,value,live);
+            try{AiPersonalityStore(marker,value,snapshot);}
+            catch(Exception ex){throw new InvalidOperationException("Personality written, but ownership snapshot failed; live file preserved as user-managed.",ex);}
+            Console.WriteLine(live==null?"Enabled evidence-first personality.":"Updated evidence-first personality.");
+            return "Enabled";
+        }
+    }
+
+    static string AiPersonality(string action,string exe)
+    {
+        string dir=AiConfigDirectory(exe);
+        string key;
+        using(var sha=SHA256.Create())
+            key=BitConverter.ToString(sha.ComputeHash(AiPersonalityUtf8.GetBytes(Path.GetFullPath(dir).TrimEnd(Path.DirectorySeparatorChar,Path.AltDirectorySeparatorChar).ToUpperInvariant()))).Replace("-","").ToLowerInvariant();
+        return AiPersonalityApply(action,dir,Path.Combine(AiRoot,"opencode-personality-"+key),AiPersonalityFetch);
+    }
+
+    static void AiDefaultPersonality(string exe)
+    {
+        try{AiPersonality("default",exe);}
+        catch(Exception ex){Console.WriteLine("Personality not changed: "+ex.Message);}
+    }
+
+    // Only ordinary, approved updates call this. Missing, independently
+    // installed, opted-out and customized configurations are not adopted.
+    static void AiRefreshPersonalityAfterUpdate()
+    {
+        if(!String.IsNullOrEmpty(TestRootOverride)||IsAdministrator())return;
+        try
+        {
+            string exe=AiExecutable("opencode");
+            if(String.IsNullOrEmpty(exe))return;
+            if(!AiVersion(exe).StartsWith("2.",StringComparison.Ordinal))
+                throw new InvalidOperationException("A verified OpenCode v2 executable is required.");
+            AiRefreshPersonalityAfterUpdate(exe,()=>AiOwned("opencode")!=null,AiPersonality);
+        }
+        catch(Exception ex){Console.WriteLine("Personality refresh not completed: "+ex.Message);}
+    }
+
+    static void AiRefreshPersonalityAfterUpdate(string exe,Func<bool> owned,Func<string,string,string> apply)
+    {
+        if(String.IsNullOrEmpty(exe))return;
+        string state=apply("status",exe);
+        if(state=="Enabled")apply("update",exe);
+        else if(state=="Disabled"&&owned())apply("default",exe);
+    }
+
+    static string AiPersonalityLabel()
+    {
+        try{return AiPersonality("status",AiOpenCode());}
+        catch(Exception){return "Unavailable / user-managed";}
     }
 
     static string AiShortcutPath()
@@ -3307,8 +3506,9 @@ internal static class WgdotNative
         {
             int choice=ReadGroupedChoice("ai-preferences","OpenCode preferences",new List<string>{
                 "Native theme, keybindings and client preferences","List connected accounts","Connect a provider",
-                "List available provider models","Open global configuration directory","Native server status","Stop native server for maintenance","Preferences documentation","Back"},0,null);
-            if(choice<0 || choice==8)return;
+                "List available provider models","Open global configuration directory","Native server status","Stop native server for maintenance","Preferences documentation",
+                "Evidence-first personality ["+AiPersonalityLabel()+"]","Update personality","Back"},0,null);
+            if(choice<0 || choice==10)return;
             string exe=AiOpenCode();
             if(choice==0) {Console.WriteLine("Use /themes and native commands; your custom settings remain intact.");AiRequireSuccess(AiLaunch(new[]{"--new"}));}
             else if(choice==1) AiRequireSuccess(AiRun(exe,"auth","list"));
@@ -3318,6 +3518,11 @@ internal static class WgdotNative
             else if(choice==5) AiRequireSuccess(AiRun(exe,"service","status"));
             else if(choice==6 && AiConfirm("Stop the native OpenCode server? This disconnects active clients")) AiRequireSuccess(AiRun(exe,"service","stop"));
             else if(choice==7) OpenUrl("https://opencode.ai/docs/cli/");
+            else if(choice==8||choice==9)
+            {
+                try{AiPersonality(choice==8?"toggle":"update",exe);}
+                catch(Exception ex){Console.WriteLine("Personality not changed: "+ex.Message);}
+            }
             Pause();
         }
     }
@@ -3543,9 +3748,73 @@ internal static class WgdotNative
         Console.WriteLine("PASS: AI launch arguments, exit status and return-to-menu ordering (fixture).");
     }
 
+    static void AiPersonalitySelfTest(string temp)
+    {
+        string dir=Path.Combine(temp,"personality-config"),marker=Path.Combine(temp,"personality-state","snapshot");
+        string path=Path.Combine(dir,"AGENTS.md");
+        string prompt="Purpose:\nFixture for evidence-first instructions.\n\nGuardrails:\nPreserve user files and validate all required changes.\n\nCommunication:\nBe concise.";
+        string fence=new string((char)96,3);
+        Func<string,byte[]> readme=value=>AiPersonalityUtf8.GetBytes("# LLM Personality\n\nCharacter count: **"+value.Length.ToString(CultureInfo.InvariantCulture)+"**\n\n"+fence+"text\n"+value+"\n"+fence+"\n");
+        byte[] old=AiPersonalityParse(readme(prompt)),next=AiPersonalityParse(readme(prompt+"\nRefreshed guidance."));
+        if(!AiPersonalitySame(old,AiPersonalityUtf8.GetBytes(prompt+"\n")))throw new Exception("Personality extraction failed.");
+        Func<byte[]> offline=()=>{throw new IOException("fixture offline");};
+        bool refused=false;
+        try{AiPersonalityApply("default",dir,marker,offline);}catch(InvalidOperationException){refused=true;}
+        if(!refused||File.Exists(path)||File.Exists(marker))throw new Exception("Fresh offline personality was installed.");
+        if(AiPersonalityApply("default",dir,marker,()=>old)!="Enabled"||!AiPersonalitySame(AiPersonalityRead(path),old))
+            throw new Exception("Personality install failed.");
+        if(AiPersonalityApply("update",dir,marker,()=>next)!="Enabled"||!AiPersonalitySame(AiPersonalityRead(path),next)||!AiPersonalitySame(AiPersonalityRead(marker),next))
+            throw new Exception("Personality refresh failed.");
+        foreach(Func<byte[]> bad in new Func<byte[]>[]{offline,()=>AiPersonalityParse(AiPersonalityUtf8.GetBytes("# broken upstream\n"))})
+        {
+            refused=false;
+            try{AiPersonalityApply("update",dir,marker,bad);}catch(InvalidOperationException){refused=true;}
+            if(!refused||!AiPersonalitySame(AiPersonalityRead(path),next)||!AiPersonalitySame(AiPersonalityRead(marker),next))
+                throw new Exception("Failed refresh changed instructions.");
+        }
+        AiPersonalityApply("toggle",dir,marker,offline);
+        int fetches=0;
+        if(AiPersonalityApply("default",dir,marker,()=>{fetches++;return old;})!="Disabled"||fetches!=0||File.Exists(path))
+            throw new Exception("Personality opt-out lost.");
+        AiPersonalityApply("enable",dir,marker,offline);
+        if(!AiPersonalitySame(AiPersonalityRead(path),next))throw new Exception("Offline cached enable failed.");
+        File.WriteAllText(path,"custom instructions",AiPersonalityUtf8);
+        foreach(string action in new[]{"toggle","update","disable"})
+        {
+            refused=false;
+            try{AiPersonalityApply(action,dir,marker,()=>old);}catch(InvalidOperationException){refused=true;}
+            if(!refused||File.ReadAllText(path)!="custom instructions")throw new Exception("User instructions not preserved.");
+        }
+        if(AiPersonalityApply("default",dir,marker,()=>{fetches++;return old;})!="User-managed"||fetches!=0)
+            throw new Exception("User-managed default fetched or changed instructions.");
+        // Exercise the normal-maintenance decision with the real filesystem
+        // personality transaction, using an isolated verified-client fixture.
+        string automaticDir=Path.Combine(temp,"personality-auto-config"),automaticMarker=Path.Combine(temp,"personality-auto-state","snapshot");
+        string automaticPath=Path.Combine(automaticDir,"AGENTS.md");
+        byte[] upstream=old;
+        int autoFetches=0;
+        Func<string,string,string> apply=(action,exe)=>AiPersonalityApply(action,automaticDir,automaticMarker,()=>{autoFetches++;return upstream;});
+        AiRefreshPersonalityAfterUpdate(null,()=>true,apply);
+        AiRefreshPersonalityAfterUpdate("fixture",()=>false,apply);
+        if(autoFetches!=0||File.Exists(automaticPath))throw new Exception("Automatic refresh adopted a missing or independent OpenCode install.");
+        AiRefreshPersonalityAfterUpdate("fixture",()=>true,apply);
+        if(autoFetches!=1||!AiPersonalitySame(AiPersonalityRead(automaticPath),old))throw new Exception("Automatic managed installation failed.");
+        upstream=next;
+        AiRefreshPersonalityAfterUpdate("fixture",()=>false,apply);
+        if(autoFetches!=2||!AiPersonalitySame(AiPersonalityRead(automaticPath),next))throw new Exception("Automatic managed refresh failed.");
+        apply("disable","fixture");
+        AiRefreshPersonalityAfterUpdate("fixture",()=>true,apply);
+        if(autoFetches!=2||File.Exists(automaticPath))throw new Exception("Automatic refresh ignored opt-out.");
+        Directory.CreateDirectory(automaticDir);
+        File.WriteAllText(automaticPath,"custom instructions",AiPersonalityUtf8);
+        AiRefreshPersonalityAfterUpdate("fixture",()=>true,apply);
+        if(autoFetches!=2||File.ReadAllText(automaticPath)!="custom instructions")throw new Exception("Automatic refresh ignored user ownership.");
+    }
+
     static void AiSelfTest(string temp)
     {
         AiLaunchSelfTest();
+        AiPersonalitySelfTest(temp);
         if (AiEndpoint("http://127.0.0.1:11434/v1") != AiLocalEndpoint)
             throw new Exception("AI endpoint normalization failed.");
         foreach (string invalid in new[] {"file:///tmp", "https://user:password@example.com", "https://example.com?key=secret", "https://example.com/other"})
@@ -3639,6 +3908,8 @@ internal static class WgdotNative
         if(action == "service" && rest.Length==1) return AiService(rest[0]);
         if(action == "service" && rest.Length==0) { AiServiceMenu(); return 0; }
         if(action == "preferences" && rest.Length==0) { AiPreferencesMenu(); return 0; }
+        if(action == "personality" && rest.Length==1 && new[]{"status","enable","disable","toggle","update"}.Contains(rest[0]))
+        {string status=AiPersonality(rest[0],AiOpenCode());if(rest[0]=="status")Console.WriteLine(status);return 0;}
         if(action == "remote" && rest.Length==0) { AiRemoteMenu(); return 0; }
         if(action == "inference" && rest.Length==0) { AiPerformanceMenu(); return 0; }
         if(action == "mcp" && rest.Length==0) { AiMcpMenu(); return 0; }
@@ -3650,7 +3921,7 @@ internal static class WgdotNative
             return AiRun(AiOpenCode(),new[]{action}.Concat(rest).ToArray());
         if(action == "help" && rest.Length==0)
         {
-            Console.WriteLine("wgdot ai [status|setup|launch|install|update|uninstall|configure|models|recommend|service|serve|inference|preferences|remote|shortcut|mcp|plugin|auth]");
+            Console.WriteLine("wgdot ai [status|setup|launch|install|update|uninstall|configure|models|recommend|service|serve|inference|preferences|personality|remote|shortcut|mcp|plugin|auth]");
             return 0;
         }
         throw new ArgumentException("Unknown AI command. Run wgdot ai help.");
@@ -18887,6 +19158,8 @@ class WgdotHidden
         UpdateSourceStateAfterApply(source);
         if (String.Equals(mode, "update", StringComparison.OrdinalIgnoreCase))
             TryRestorePrivacySexyCompatibilityAfterManagedUpdate();
+        if (String.Equals(mode, "update", StringComparison.OrdinalIgnoreCase))
+            AiRefreshPersonalityAfterUpdate();
         ReturnRuntimeSourceToMainAfterStableApply(source);
         RestartDesktopSessionAfterManagedApply(plan);
         ScheduleGitRuntimeSync(source, pendingGitRuntime);
